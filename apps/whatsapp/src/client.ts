@@ -1,0 +1,241 @@
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState,
+  WASocket,
+  fetchLatestBaileysVersion,
+  Browsers,
+} from "@whiskeysockets/baileys";
+import { Boom } from "@hapi/boom";
+import pino from "pino";
+import qrcode from "qrcode-terminal";
+import QRCode from "qrcode";
+import path from "node:path";
+import fs from "node:fs";
+import { config, DmMessageStore } from "@bot/core";
+import { MessageHandler } from "./handlers/messageHandler.js";
+import { ReactionHandler } from "./handlers/reactionHandler.js";
+import { StatusHandler } from "./handlers/statusHandler.js";
+import { AntiDeleteHandler } from "./handlers/antiDeleteHandler.js";
+import { ViewOnceHandler } from "./handlers/viewOnceHandler.js";
+
+export class WhatsAppClient {
+  private static instance: WhatsAppClient | null = null;
+  public sock: WASocket | null = null;
+  private authDir = path.resolve(process.cwd(), "auth/baileys_auth");
+
+  public connectionStatus: "disconnected" | "connecting" | "connected" =
+    "disconnected";
+  public latestQr: string | null = null;
+  public latestQrDataUrl: string | null = null;
+  public activeUser: { id?: string; name?: string } | null = null;
+  public latestPairingCode: string | null = null;
+
+  public static getInstance(): WhatsAppClient {
+    if (!this.instance) {
+      this.instance = new WhatsAppClient();
+    }
+    return this.instance;
+  }
+
+  /**
+   * Request an 8-digit pairing code for the given phone number
+   */
+  public async requestPairingCode(phoneNumber: string): Promise<string> {
+    const cleanNumber = phoneNumber.replace(/\D/g, "");
+    if (!cleanNumber || cleanNumber.length < 8) {
+      throw new Error(
+        "Invalid phone number. Please include your country code without '+' (e.g. 2348012345678)."
+      );
+    }
+
+    // If socket is disconnected or not initialized, start it and wait
+    if (!this.sock || this.connectionStatus === "disconnected") {
+      console.log(`[WhatsApp] Socket not connected. Initializing for +${cleanNumber}...`);
+      await this.start();
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+
+    if (!this.sock) {
+      throw new Error("Unable to establish WhatsApp socket connection. Please try again.");
+    }
+
+    try {
+      const rawCode = await this.sock.requestPairingCode(cleanNumber);
+      const formatted = rawCode?.match(/.{1,4}/g)?.join("-") || rawCode;
+      this.latestPairingCode = formatted;
+
+      console.log("\n=======================================================");
+      console.log(`📱 WhatsApp Pairing Code for +${cleanNumber}: ${formatted}`);
+      console.log("Enter this code in WhatsApp > Linked Devices > Link with phone number");
+      console.log("=======================================================\n");
+
+      return formatted;
+    } catch (err: any) {
+      console.error(`[WhatsApp] Pairing Code Error for +${cleanNumber}:`, err.message);
+      // If connection closed during request, restart socket for fresh attempt
+      if (err.message?.includes("Connection Closed")) {
+        await this.start();
+        throw new Error(
+          "Connection refreshed. Please click 'Generate 8-Digit Pairing Code' again."
+        );
+      }
+      throw err;
+    }
+  }
+
+  public async start() {
+    WhatsAppClient.instance = this;
+
+    if (!fs.existsSync(this.authDir)) {
+      fs.mkdirSync(this.authDir, { recursive: true });
+    }
+
+    const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const logger = pino({ level: "silent" });
+    this.connectionStatus = "connecting";
+
+    this.sock = makeWASocket({
+      version,
+      logger,
+      printQRInTerminal: false,
+      auth: state,
+      browser: Browsers.ubuntu("Chrome"),
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: true,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 30000,
+    });
+
+    // Handle credentials update
+    this.sock.ev.on("creds.update", saveCreds);
+
+    // Handle connection updates (Pairing code & QR)
+    this.sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        this.latestQr = qr;
+        try {
+          this.latestQrDataUrl = await QRCode.toDataURL(qr, {
+            margin: 2,
+            scale: 6,
+          });
+        } catch (_) {}
+
+        if (config.waAuthMethod === "qr") {
+          console.log("\n================ WHATSAPP QR CODE ================");
+          console.log("Scan this QR code with WhatsApp > Linked Devices:");
+          qrcode.generate(qr, { small: true });
+          console.log("===================================================\n");
+        }
+      }
+
+      // If pairing phone number was set in .env and not registered yet
+      if (!this.sock?.authState.creds.registered && config.waPhoneNumber && !this.latestPairingCode) {
+        setTimeout(async () => {
+          try {
+            await this.requestPairingCode(config.waPhoneNumber);
+          } catch (_) {}
+        }, 3000);
+      }
+
+      if (connection === "close") {
+        this.connectionStatus = "disconnected";
+        this.activeUser = null;
+        const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+        console.log(
+          `[WhatsApp] Connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`
+        );
+
+        if (shouldReconnect) {
+          setTimeout(() => this.start(), 3000);
+        } else {
+          console.log("[WhatsApp] Logged out. Resetting session credentials.");
+          try {
+            fs.rmSync(this.authDir, { recursive: true, force: true });
+          } catch (_) {}
+          setTimeout(() => this.start(), 3000);
+        }
+      } else if (connection === "open") {
+        this.connectionStatus = "connected";
+        this.latestQr = null;
+        this.latestQrDataUrl = null;
+        this.latestPairingCode = null;
+        this.activeUser = this.sock?.user || null;
+
+        const userNumber = this.sock?.user?.id ? this.sock.user.id.split(":")[0] : "Bot";
+        console.log(
+          `\n✅ [WhatsApp] Connected successfully as ${this.sock?.user?.name || "Bot"} (+${userNumber})`
+        );
+        console.log(`🤖 Bot Name: ${config.botName} | Prefix: ${config.botPrefix}\n`);
+      }
+    });
+
+    // Process chat history sync to capture recent view-once and DM messages
+    this.sock.ev.on("messaging-history.set", async ({ messages }) => {
+      console.log(`[WhatsApp] Processing history sync (${messages.length} messages)...`);
+      for (const msg of messages) {
+        if (!msg.message) continue;
+        ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
+
+        if (msg.key.remoteJid && !msg.key.remoteJid.endsWith("@g.us") && msg.key.id) {
+          DmMessageStore.set({
+            id: msg.key.id,
+            senderJid: msg.key.participant || msg.key.remoteJid,
+            chatJid: msg.key.remoteJid,
+            timestamp:
+              typeof msg.messageTimestamp === "number"
+                ? msg.messageTimestamp * 1000
+                : Date.now(),
+            rawMessage: msg,
+          });
+        }
+      }
+    });
+
+    // Handle incoming messages & reactions
+    this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
+      for (const msg of messages) {
+        if (!msg.message) continue;
+
+        // Intercept & pre-buffer any view-once media immediately upon arrival
+        ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
+
+        // Status broadcasts
+        if (msg.key.remoteJid === "status@broadcast") {
+          await StatusHandler.handleStatusBroadcast(this.sock!, msg);
+          continue;
+        }
+
+        // Reaction messages
+        if (msg.message?.reactionMessage) {
+          await ReactionHandler.handleReaction(this.sock!, msg);
+          continue;
+        }
+
+        // Revoke / Delete message protocol
+        if (msg.message?.protocolMessage) {
+          await AntiDeleteHandler.handleRevoke(this.sock!, msg);
+          continue;
+        }
+
+        // Standard commands, DM caching & view once caching
+        await MessageHandler.handleMessage(this.sock!, msg);
+      }
+    });
+
+    // Also listen to messages.update for revokes that arrive as status updates
+    this.sock.ev.on("messages.update", async (updates) => {
+      for (const update of updates) {
+        if (update.update?.message?.protocolMessage) {
+          await AntiDeleteHandler.handleRevoke(this.sock!, update as any);
+        }
+      }
+    });
+  }
+}

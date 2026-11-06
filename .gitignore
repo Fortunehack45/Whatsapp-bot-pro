@@ -1,0 +1,13 @@
+node_modules/
+dist/
+**/dist/
+.env
+.env.local
+auth/
+**/auth/
+downloads/
+temp/
+*.log
+*.mp4
+*.mp3
+.DS_Store

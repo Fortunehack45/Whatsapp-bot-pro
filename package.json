@@ -1,0 +1,31 @@
+{
+  "name": "omni-media-bot-monorepo",
+  "version": "1.0.0",
+  "description": "Unified Telegram & WhatsApp Bot Monorepo for Media Downloads, AI, News, and Advanced WhatsApp Features",
+  "private": true,
+  "workspaces": [
+    "packages/core",
+    "apps/telegram",
+    "apps/whatsapp"
+  ],
+  "scripts": {
+    "start": "tsx server.ts",
+    "dev": "tsx watch server.ts",
+    "build": "npm run build --workspaces --if-present",
+    "dev:tg": "npm --workspace=apps/telegram run dev",
+    "dev:wa": "npm --workspace=apps/whatsapp run dev",
+    "start:tg": "npm --workspace=apps/telegram run start",
+    "start:wa": "npm --workspace=apps/whatsapp run start",
+    "start:all": "tsx server.ts",
+    "test": "npm --workspace=packages/core test"
+  },
+  "devDependencies": {
+    "@types/qrcode": "^1.5.6",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  }
+}

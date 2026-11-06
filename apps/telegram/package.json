@@ -1,0 +1,21 @@
+{
+  "name": "@bot/telegram",
+  "version": "1.0.0",
+  "description": "Telegram Bot for Music, Video, Movie, App Downloads, News, and AI Assistant",
+  "main": "./dist/index.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@bot/core": "*",
+    "grammy": "^1.35.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

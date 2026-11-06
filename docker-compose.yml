@@ -1,0 +1,19 @@
+version: "3.8"
+
+services:
+  omni-bot:
+    build: .
+    container_name: omni_bot_service
+    restart: always
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - ./auth:/app/auth
+      - ./downloads:/app/downloads
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

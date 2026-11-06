@@ -1,0 +1,24 @@
+{
+  "name": "@bot/whatsapp",
+  "version": "1.0.0",
+  "description": "WhatsApp Multi-Device Bot with View-Once Saving, Reaction Commands, and Media Downloader",
+  "main": "./dist/index.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@bot/core": "*",
+    "@whiskeysockets/baileys": "^6.7.19",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "@types/qrcode-terminal": "^0.12.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}
