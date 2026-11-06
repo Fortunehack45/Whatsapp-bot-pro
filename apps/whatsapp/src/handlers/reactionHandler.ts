@@ -52,19 +52,23 @@ export class ReactionHandler {
       }
 
       if (cached) {
-        console.log(
-          `[Reaction] Heart reaction matched View-Once ${targetMsgId}. Delivering secretly to personal chat...`
-        );
-
-        // User's personal chat with themselves ("Message yourself")
-        const selfJid = sock.user?.id
+        // Resolve the private chat of the user who reacted
+        const ownerJid = sock.user?.id
           ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
           : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
+
+        const targetPrivateJid = isFromMe
+          ? ownerJid
+          : (reactorJid.includes("@") ? reactorJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : reactorJid);
+
+        console.log(
+          `[Reaction] Heart reaction on View-Once ${targetMsgId}. Delivering to private chat ${targetPrivateJid}...`
+        );
 
         const success = await ViewOnceHandler.deliverViewOnceToPrivate(
           sock,
           cached,
-          selfJid
+          targetPrivateJid
         );
 
         if (success) {
@@ -77,6 +81,17 @@ export class ReactionHandler {
               },
             });
           } catch (_) {}
+
+          // If reacted in a group chat, notify the user discreetly to check their private DM
+          if (msg.key.remoteJid?.endsWith("@g.us")) {
+            const userPhone = targetPrivateJid.split("@")[0];
+            try {
+              await sock.sendMessage(msg.key.remoteJid, {
+                text: `🔒 @${userPhone} View-Once media sent to your private chat!`,
+                mentions: [targetPrivateJid],
+              });
+            } catch (_) {}
+          }
         }
       } else {
         console.log(

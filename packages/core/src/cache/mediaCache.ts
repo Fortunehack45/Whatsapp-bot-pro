@@ -25,12 +25,36 @@ export class MediaCache {
     try {
       if (!fs.existsSync(this.CACHE_DIR)) {
         fs.mkdirSync(this.CACHE_DIR, { recursive: true });
+      } else {
+        // Load persisted view-once metadata into store on startup
+        const files = fs.readdirSync(this.CACHE_DIR);
+        const now = Date.now();
+        for (const file of files) {
+          if (file.endsWith(".json")) {
+            try {
+              const content = fs.readFileSync(path.join(this.CACHE_DIR, file), "utf8");
+              const meta = JSON.parse(content) as CachedViewOnce;
+              if (now - meta.timestamp < this.TTL_MS) {
+                // If binary buffer exists on disk, load it
+                const binPath = path.join(this.CACHE_DIR, `${meta.id}.bin`);
+                if (fs.existsSync(binPath)) {
+                  meta.mediaBuffer = fs.readFileSync(binPath);
+                }
+                this.viewOnceStore.set(meta.id, meta);
+              } else {
+                fs.unlinkSync(path.join(this.CACHE_DIR, file));
+                const binPath = path.join(this.CACHE_DIR, `${meta.id}.bin`);
+                if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
+              }
+            } catch (_) {}
+          }
+        }
       }
     } catch (_) {}
   }
 
   /**
-   * Save a View-Once message to cache
+   * Save a View-Once message metadata and optional buffer to cache and disk
    */
   public static setViewOnce(entry: CachedViewOnce) {
     this.init();
@@ -42,6 +66,13 @@ export class MediaCache {
         this.viewOnceStore.delete(firstKey);
       }
     }
+
+    // Persist metadata (without memory buffer) to disk
+    try {
+      const metaPath = path.join(this.CACHE_DIR, `${entry.id}.json`);
+      const { mediaBuffer, ...meta } = entry;
+      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+    } catch (_) {}
 
     // Persist media buffer to disk if present
     if (entry.mediaBuffer && entry.mediaBuffer.length > 0) {
@@ -55,12 +86,40 @@ export class MediaCache {
   }
 
   /**
+   * Persist a downloaded buffer to cache and disk
+   */
+  public static saveBuffer(id: string, buf: Buffer) {
+    this.init();
+    const entry = this.viewOnceStore.get(id);
+    if (entry) {
+      entry.mediaBuffer = buf;
+    }
+    try {
+      const filePath = path.join(this.CACHE_DIR, `${id}.bin`);
+      fs.writeFileSync(filePath, buf);
+    } catch (_) {}
+  }
+
+  /**
    * Retrieve a View-Once message by its message ID
    */
   public static getViewOnce(id: string): CachedViewOnce | undefined {
     this.init();
     this.cleanExpired();
-    const entry = this.viewOnceStore.get(id);
+    let entry = this.viewOnceStore.get(id);
+
+    // If not in memory, try loading from disk
+    if (!entry) {
+      try {
+        const metaPath = path.join(this.CACHE_DIR, `${id}.json`);
+        if (fs.existsSync(metaPath)) {
+          const content = fs.readFileSync(metaPath, "utf8");
+          entry = JSON.parse(content) as CachedViewOnce;
+          this.viewOnceStore.set(id, entry);
+        }
+      } catch (_) {}
+    }
+
     if (!entry) return undefined;
 
     // Load media buffer from disk if not in memory
@@ -80,7 +139,8 @@ export class MediaCache {
    * Check if a message is in the View-Once cache
    */
   public static hasViewOnce(id: string): boolean {
-    return this.viewOnceStore.has(id);
+    this.init();
+    return this.viewOnceStore.has(id) || fs.existsSync(path.join(this.CACHE_DIR, `${id}.json`));
   }
 
   /**
@@ -92,10 +152,10 @@ export class MediaCache {
       if (now - value.timestamp > this.TTL_MS) {
         this.viewOnceStore.delete(key);
         try {
-          const filePath = path.join(this.CACHE_DIR, `${key}.bin`);
-          if (fs.existsSync(filePath)) {
-            fs.unlinkSync(filePath);
-          }
+          const jsonPath = path.join(this.CACHE_DIR, `${key}.json`);
+          if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
+          const binPath = path.join(this.CACHE_DIR, `${key}.bin`);
+          if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
         } catch (_) {}
       }
     }

@@ -45,13 +45,12 @@ export class MessageHandler {
       ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
       : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
 
-    // Normalize chatJid: never send messages to an internal @lid account in "Message yourself"
-    // to prevent WhatsApp mobile from getting stuck on "Waiting for this message"
+    // Normalize chatJid:
+    // If fromMe in "Message yourself" (endsWith @lid): map to ownerPhoneJid to prevent stuck "Waiting for this message"
+    // Otherwise keep rawChatJid so group chats (@g.us) and other users' DMs receive their responses directly!
     let chatJid = rawChatJid;
-    if (chatJid.endsWith("@lid")) {
-      if (msg.key.fromMe || !msg.key.participant) {
-        chatJid = ownerPhoneJid || chatJid;
-      }
+    if (chatJid.endsWith("@lid") && msg.key.fromMe) {
+      chatJid = ownerPhoneJid || chatJid;
     }
 
     // Cache incoming 1-on-1 DM messages for Anti-Delete recovery (strictly ignore group chats)
@@ -490,7 +489,9 @@ export class MessageHandler {
 
         // View-Once Manual Saver (Reply to View-Once with .save)
         case "save": {
-          const quotedId = msg.message.extendedTextMessage?.contextInfo?.stanzaId;
+          const quotedInfo = msg.message.extendedTextMessage?.contextInfo;
+          const quotedId = quotedInfo?.stanzaId;
+
           if (!quotedId) {
             return sock.sendMessage(
               chatJid,
@@ -499,9 +500,39 @@ export class MessageHandler {
             );
           }
 
+          // Resolve target private JID for the user who typed .save
+          const targetPrivateJid = msg.key.fromMe
+            ? ownerPhoneJid
+            : (senderJid.includes("@") ? senderJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : senderJid);
+
+          // 1. Look up in MediaCache
           let cached = MediaCache.getViewOnce(quotedId);
 
-          // 1. If not in memory cache, check DmMessageStore
+          // 2. If not found in cache, check if quotedMessage contains the view once content
+          if (!cached && quotedInfo?.quotedMessage) {
+            const extracted = ViewOnceHandler.extractViewOnce({
+              key: { id: quotedId, remoteJid: chatJid },
+              message: quotedInfo.quotedMessage,
+            } as any);
+
+            if (extracted) {
+              cached = {
+                id: quotedId,
+                senderJid: quotedInfo.participant || senderJid,
+                fromChatJid: chatJid,
+                timestamp: Date.now(),
+                messagePayload: {
+                  key: { id: quotedId, remoteJid: chatJid },
+                  message: extracted.innerPayload,
+                },
+                mediaType: extracted.mediaType,
+                caption: extracted.caption,
+              };
+              MediaCache.setViewOnce(cached);
+            }
+          }
+
+          // 3. Fallback: check DmMessageStore
           if (!cached) {
             const dmMsg = DmMessageStore.get(quotedId);
             if (dmMsg?.rawMessage) {
@@ -534,20 +565,32 @@ export class MessageHandler {
                   `• Older view-once messages sent before the bot was online expire on WhatsApp servers once opened.\n` +
                   `• WhatsApp excludes encryption keys when a view-once message is quoted/replied to.\n\n` +
                   `✨ *Good news:*\n` +
-                  `• Any new incoming View-Once photo or video is now *automatically saved* directly to your personal *"Message yourself"* chat the instant it arrives!\n` +
+                  `• Any new incoming View-Once photo or video is now *automatically saved* directly to your private chat upon arrival!\n` +
                   `• You can also react with ❤️ directly on any new View-Once message to resend it to yourself anytime!`,
               },
               { quoted: msg }
             );
           }
 
-          const success = await ViewOnceHandler.deliverViewOnceToPrivate(sock, cached);
+          const success = await ViewOnceHandler.deliverViewOnceToPrivate(sock, cached, targetPrivateJid);
           if (success) {
-            await sock.sendMessage(
-              chatJid,
-              { text: "🔒 View-Once media saved & sent secretly to your personal chat with yourself!" },
-              { quoted: msg }
-            );
+            if (chatJid.endsWith("@g.us")) {
+              const userPhone = targetPrivateJid.split("@")[0];
+              await sock.sendMessage(
+                chatJid,
+                {
+                  text: `🔒 @${userPhone} View-Once media decrypted & sent to your private chat!`,
+                  mentions: [targetPrivateJid],
+                },
+                { quoted: msg }
+              );
+            } else {
+              await sock.sendMessage(
+                chatJid,
+                { text: "🔒 View-Once media decrypted & sent to your private chat!" },
+                { quoted: msg }
+              );
+            }
           } else {
             await sock.sendMessage(
               chatJid,

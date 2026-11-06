@@ -118,9 +118,11 @@ export class ViewOnceHandler {
     // Pre-decrypt media immediately before tokens expire
     downloadMediaMessage(normalizedMsg, "buffer", {})
       .then(async (buf) => {
-        cachedEntry.mediaBuffer = buf as Buffer;
+        const buffer = buf as Buffer;
+        cachedEntry.mediaBuffer = buffer;
+        MediaCache.saveBuffer(msg.key.id!, buffer);
         console.log(
-          `[ViewOnce] ✅ Successfully pre-cached ${mediaType} buffer for ${msg.key.id} (${(buf as Buffer).length} bytes)`
+          `[ViewOnce] ✅ Successfully pre-cached ${mediaType} buffer for ${msg.key.id} (${buffer.length} bytes)`
         );
 
         // Auto-save: Deliver straight to user's personal "Message yourself" chat!
@@ -134,7 +136,7 @@ export class ViewOnceHandler {
   }
 
   /**
-   * Decrypt and deliver the view-once media privately to the user's personal chat with themselves
+   * Decrypt and deliver the view-once media privately to the user's personal chat
    */
   public static async deliverViewOnceToPrivate(
     sock: WASocket,
@@ -142,15 +144,21 @@ export class ViewOnceHandler {
     recipientJid?: string
   ): Promise<boolean> {
     try {
-      // STRICTLY send to user's personal "Message yourself" private chat
-      // NEVER send to sender's DM or group chat!
       const ownerJid = sock.user?.id
         ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
         : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
 
-      const selfDestination = ownerJid || recipientJid;
-      if (!selfDestination) {
+      // If a specific recipientJid was provided (the user requesting the save), use it!
+      // Otherwise default to the bot owner's personal chat
+      let targetJid = recipientJid || ownerJid;
+      if (!targetJid) {
         console.error("[ViewOnce] No personal user JID resolved to deliver view-once!");
+        return false;
+      }
+
+      // Strictly refuse to send view-once to a group chat
+      if (targetJid.includes("@g.us")) {
+        console.error("[ViewOnce] Refusing to send view-once to a group chat:", targetJid);
         return false;
       }
 
@@ -162,24 +170,25 @@ export class ViewOnceHandler {
           {}
         )) as Buffer;
         cached.mediaBuffer = buffer;
+        MediaCache.saveBuffer(cached.id, buffer);
       }
 
-      const senderNumber = cached.senderJid.split("@")[0];
+      const senderNumber = cached.senderJid.split("@")[0].split(":")[0];
       const captionText =
         `🔓 *[${config.botName}] View-Once Saved Privately*\n\n` +
         `👤 *Sender:* @${senderNumber}\n` +
         `📅 *Time:* ${new Date(cached.timestamp).toLocaleTimeString()}\n` +
         (cached.caption ? `💬 *Caption:* ${cached.caption}\n` : "") +
-        `\n_Delivered secretly to your personal "Message yourself" chat._`;
+        `\n_Delivered securely to your private chat._`;
 
       if (cached.mediaType === "image") {
-        await sock.sendMessage(selfDestination, {
+        await sock.sendMessage(targetJid, {
           image: buffer,
           caption: captionText,
           mentions: [cached.senderJid],
         });
       } else {
-        await sock.sendMessage(selfDestination, {
+        await sock.sendMessage(targetJid, {
           video: buffer,
           caption: captionText,
           mentions: [cached.senderJid],
@@ -187,7 +196,7 @@ export class ViewOnceHandler {
       }
 
       console.log(
-        `[ViewOnce] Successfully delivered decrypted media ${cached.id} secretly to personal chat ${selfDestination}`
+        `[ViewOnce] Successfully delivered decrypted media ${cached.id} secretly to private chat ${targetJid}`
       );
       return true;
     } catch (error: any) {
