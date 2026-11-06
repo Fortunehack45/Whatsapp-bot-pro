@@ -1,5 +1,4 @@
 import axios from "axios";
-import { JioSaavnService, SongMetadata } from "./jiosaavn.js";
 import { SocialDownloader, MediaDownloadResult } from "../media/socialDownloader.js";
 
 export interface SpotifyTrackInfo {
@@ -52,28 +51,19 @@ export class SpotifyService {
   }
 
   /**
-   * Search and download the best audio matching a Spotify track
+   * Search and download the high-fidelity audio matching a Spotify track
    */
   public static async downloadSpotifyTrack(spotifyUrl: string): Promise<{
     metadata: SpotifyTrackInfo;
-    saavnMatch?: SongMetadata;
-    audioFile?: MediaDownloadResult;
+    audioFile: MediaDownloadResult;
   } | null> {
     const info = await this.getTrackInfo(spotifyUrl);
     if (!info) return null;
 
     const query = `${info.title} ${info.artist}`.trim();
+    console.log(`[SpotifyService] Resolved Spotify track: "${info.title}" by "${info.artist}". Extracting audio...`);
 
-    // Try JioSaavn 320kbps first
-    const saavnResults = await JioSaavnService.searchSongs(query, 3);
-    if (saavnResults.length > 0) {
-      return {
-        metadata: info,
-        saavnMatch: saavnResults[0],
-      };
-    }
-
-    // Fallback to YouTube Music high-quality extraction
+    // Download exact track using hardened YouTube Music extractor
     const audio = await SocialDownloader.searchAndDownloadYouTubeAudio(query);
     return {
       metadata: info,

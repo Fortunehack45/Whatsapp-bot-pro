@@ -37,8 +37,22 @@ export class MessageHandler {
       msg.message.videoMessage?.caption ||
       "";
 
-    const chatJid = msg.key.remoteJid || "";
-    const senderJid = msg.key.participant || chatJid;
+    const rawChatJid = msg.key.remoteJid || "";
+    const senderJid = msg.key.participant || rawChatJid;
+
+    // Resolve owner's direct phone JID (@s.whatsapp.net)
+    const ownerPhoneJid = sock.user?.id
+      ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
+      : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
+
+    // Normalize chatJid: never send messages to an internal @lid account in "Message yourself"
+    // to prevent WhatsApp mobile from getting stuck on "Waiting for this message"
+    let chatJid = rawChatJid;
+    if (chatJid.endsWith("@lid")) {
+      if (msg.key.fromMe || !msg.key.participant) {
+        chatJid = ownerPhoneJid || chatJid;
+      }
+    }
 
     // Cache incoming 1-on-1 DM messages for Anti-Delete recovery (strictly ignore group chats)
     if (!chatJid.endsWith("@g.us") && msg.key.id) {
@@ -255,29 +269,35 @@ export class MessageHandler {
             );
           }
 
-          await sock.sendMessage(chatJid, { text: "⏳ Resolving Spotify track..." }, { quoted: msg });
-          const res = await SpotifyService.downloadSpotifyTrack(query);
-          if (!res) {
-            return sock.sendMessage(chatJid, { text: "❌ Failed to resolve Spotify track." }, { quoted: msg });
-          }
+          await sock.sendMessage(chatJid, { text: "⏳ Resolving & downloading Spotify track..." }, { quoted: msg });
+          try {
+            const res = await SpotifyService.downloadSpotifyTrack(query);
+            if (!res || !res.audioFile) {
+              return sock.sendMessage(chatJid, { text: "❌ Failed to resolve or download Spotify track." }, { quoted: msg });
+            }
 
-          if (res.saavnMatch) {
-            await sock.sendMessage(chatJid, {
-              audio: { url: res.saavnMatch.downloadUrl },
-              mimetype: "audio/mp4",
-              fileName: `${res.saavnMatch.title}.mp3`,
-              caption: `🎵 *${res.saavnMatch.title}* - ${res.saavnMatch.artist}\n⚡ 320kbps High Quality Audio`,
-            }, { quoted: msg });
-          } else if (res.audioFile) {
             const buffer = fs.readFileSync(res.audioFile.filePath);
             await sock.sendMessage(chatJid, {
               audio: buffer,
               mimetype: "audio/mp4",
-              fileName: `${res.audioFile.title}.mp3`,
+              fileName: `${res.metadata.title} - ${res.metadata.artist}.mp3`,
+              ptt: false,
             }, { quoted: msg });
+
+            await sock.sendMessage(chatJid, {
+              text:
+                `🎵 *${res.metadata.title}*\n` +
+                `👤 *Artist:* ${res.metadata.artist}\n` +
+                `⚡ *High-Fidelity Audio Delivered*\n` +
+                `🤖 *Delivered by:* ${config.botName}`,
+            }, { quoted: msg });
+
             try {
               fs.unlinkSync(res.audioFile.filePath);
             } catch (_) {}
+          } catch (spotifyErr: any) {
+            console.error("[Spotify Error]:", spotifyErr.message);
+            await sock.sendMessage(chatJid, { text: `❌ Spotify error: ${spotifyErr.message}` }, { quoted: msg });
           }
           break;
         }

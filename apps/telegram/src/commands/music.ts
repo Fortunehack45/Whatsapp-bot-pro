@@ -101,21 +101,11 @@ musicComposer.command("spotify", async (ctx) => {
       );
     }
 
-    if (res.saavnMatch) {
-      await ctx.replyWithAudio(new InputFile(new URL(res.saavnMatch.downloadUrl)), {
-        title: res.saavnMatch.title,
-        performer: res.saavnMatch.artist,
-        duration: res.saavnMatch.duration,
-        thumbnail: res.metadata.thumbnail
-          ? new InputFile(new URL(res.metadata.thumbnail))
-          : undefined,
-        caption: `🎵 *${res.saavnMatch.title}* - ${res.saavnMatch.artist}\n⚡ 320kbps Audio`,
-        parse_mode: "Markdown",
-      });
-    } else if (res.audioFile) {
+    if (res.audioFile) {
       await ctx.replyWithAudio(new InputFile(res.audioFile.filePath), {
-        title: res.audioFile.title,
-        caption: `🎵 *${res.audioFile.title}*`,
+        title: res.metadata.title,
+        performer: res.metadata.artist,
+        caption: `🎵 *${res.metadata.title}* - ${res.metadata.artist}\n⚡ High-Fidelity Audio Delivered`,
         parse_mode: "Markdown",
       });
       try {
