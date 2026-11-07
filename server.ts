@@ -4,6 +4,15 @@ import { config } from "@bot/core";
 import { WhatsAppClient } from "./apps/whatsapp/dist/client.js";
 import { createTelegramBot } from "./apps/telegram/dist/bot.js";
 
+// Global resilience handlers to keep server alive across WebSocket network drops
+process.on("unhandledRejection", (reason: any) => {
+  console.warn("[Server Notice] Unhandled rejection prevented from crashing process:", reason?.message || reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.warn("[Server Notice] Uncaught exception prevented from crashing process:", err?.message || err);
+});
+
 const PORT = parseInt(process.env.PORT || "3000", 10);
 
 const server = http.createServer((req, res) => {

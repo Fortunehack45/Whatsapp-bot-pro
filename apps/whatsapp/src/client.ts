@@ -84,97 +84,112 @@ export class WhatsAppClient {
   }
 
   public async start() {
-    WhatsAppClient.instance = this;
+    try {
+      WhatsAppClient.instance = this;
 
-    if (!fs.existsSync(this.authDir)) {
-      fs.mkdirSync(this.authDir, { recursive: true });
-    }
-
-    const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-    const { version } = await fetchLatestBaileysVersion();
-
-    const logger = pino({ level: "silent" });
-    this.connectionStatus = "connecting";
-
-    this.sock = makeWASocket({
-      version,
-      logger,
-      printQRInTerminal: false,
-      auth: state,
-      browser: Browsers.ubuntu("Chrome"),
-      syncFullHistory: false,
-      generateHighQualityLinkPreview: true,
-      connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
-      keepAliveIntervalMs: 30000,
-    });
-
-    // Handle credentials update
-    this.sock.ev.on("creds.update", saveCreds);
-
-    // Handle connection updates (Pairing code & QR)
-    this.sock.ev.on("connection.update", async (update) => {
-      const { connection, lastDisconnect, qr } = update;
-
-      if (qr) {
-        this.latestQr = qr;
-        try {
-          this.latestQrDataUrl = await QRCode.toDataURL(qr, {
-            margin: 2,
-            scale: 6,
-          });
-        } catch (_) {}
-
-        if (config.waAuthMethod === "qr") {
-          console.log("\n================ WHATSAPP QR CODE ================");
-          console.log("Scan this QR code with WhatsApp > Linked Devices:");
-          qrcode.generate(qr, { small: true });
-          console.log("===================================================\n");
-        }
+      if (!fs.existsSync(this.authDir)) {
+        fs.mkdirSync(this.authDir, { recursive: true });
       }
 
-      // If pairing phone number was set in .env and not registered yet
-      if (!this.sock?.authState.creds.registered && config.waPhoneNumber && !this.latestPairingCode) {
-        setTimeout(async () => {
+      const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+      let version: [number, number, number] | undefined;
+      try {
+        const fetched = await fetchLatestBaileysVersion();
+        version = fetched.version;
+      } catch (_) {
+        // Fallback default version if offline check fails
+      }
+
+      const logger = pino({ level: "silent" });
+      this.connectionStatus = "connecting";
+
+      this.sock = makeWASocket({
+        version,
+        logger,
+        printQRInTerminal: false,
+        auth: state,
+        browser: Browsers.ubuntu("Chrome"),
+        syncFullHistory: false,
+        generateHighQualityLinkPreview: true,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 30000,
+      });
+
+      // Handle credentials update
+      this.sock.ev.on("creds.update", saveCreds);
+
+      // Handle connection updates (Pairing code & QR)
+      this.sock.ev.on("connection.update", async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+          this.latestQr = qr;
           try {
-            await this.requestPairingCode(config.waPhoneNumber);
+            this.latestQrDataUrl = await QRCode.toDataURL(qr, {
+              margin: 2,
+              scale: 6,
+            });
           } catch (_) {}
-        }, 3000);
-      }
 
-      if (connection === "close") {
-        this.connectionStatus = "disconnected";
-        this.activeUser = null;
-        const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-
-        console.log(
-          `[WhatsApp] Connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`
-        );
-
-        if (shouldReconnect) {
-          setTimeout(() => this.start(), 3000);
-        } else {
-          console.log("[WhatsApp] Logged out. Resetting session credentials.");
-          try {
-            fs.rmSync(this.authDir, { recursive: true, force: true });
-          } catch (_) {}
-          setTimeout(() => this.start(), 3000);
+          if (config.waAuthMethod === "qr") {
+            console.log("\n================ WHATSAPP QR CODE ================");
+            console.log("Scan this QR code with WhatsApp > Linked Devices:");
+            qrcode.generate(qr, { small: true });
+            console.log("===================================================\n");
+          }
         }
-      } else if (connection === "open") {
-        this.connectionStatus = "connected";
-        this.latestQr = null;
-        this.latestQrDataUrl = null;
-        this.latestPairingCode = null;
-        this.activeUser = this.sock?.user || null;
 
-        const userNumber = this.sock?.user?.id ? this.sock.user.id.split(":")[0] : "Bot";
-        console.log(
-          `\n✅ [WhatsApp] Connected successfully as ${this.sock?.user?.name || "Bot"} (+${userNumber})`
-        );
-        console.log(`🤖 Bot Name: ${config.botName} | Prefix: ${config.botPrefix}\n`);
-      }
-    });
+        // If pairing phone number was set in .env and not registered yet
+        if (!this.sock?.authState.creds.registered && config.waPhoneNumber && !this.latestPairingCode) {
+          setTimeout(async () => {
+            try {
+              await this.requestPairingCode(config.waPhoneNumber);
+            } catch (_) {}
+          }, 3000);
+        }
+
+        if (connection === "close") {
+          this.connectionStatus = "disconnected";
+          this.activeUser = null;
+          const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+          const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+          console.log(
+            `[WhatsApp] Connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`
+          );
+
+          if (shouldReconnect) {
+            setTimeout(() => {
+              this.start().catch((err) => {
+                console.warn("[WhatsApp] Reconnect retry error:", err?.message || err);
+              });
+            }, 3000);
+          } else {
+            console.log("[WhatsApp] Logged out. Resetting session credentials.");
+            try {
+              fs.rmSync(this.authDir, { recursive: true, force: true });
+            } catch (_) {}
+            setTimeout(() => {
+              this.start().catch((err) => {
+                console.warn("[WhatsApp] Reconnect after logout retry error:", err?.message || err);
+              });
+            }, 3000);
+          }
+        } else if (connection === "open") {
+          this.connectionStatus = "connected";
+          this.latestQr = null;
+          this.latestQrDataUrl = null;
+          this.latestPairingCode = null;
+          this.activeUser = this.sock?.user || null;
+
+          const userNumber = this.sock?.user?.id ? this.sock.user.id.split(":")[0] : "Bot";
+          console.log(
+            `\n✅ [WhatsApp] Connected successfully as ${this.sock?.user?.name || "Bot"} (+${userNumber})`
+          );
+          console.log(`🤖 Bot Name: ${config.botName} | Prefix: ${config.botPrefix}\n`);
+        }
+      });
 
     // Process chat history sync to capture recent view-once and DM messages
     this.sock.ev.on("messaging-history.set", async ({ messages }) => {
@@ -237,5 +252,11 @@ export class WhatsAppClient {
         }
       }
     });
+    } catch (err: any) {
+      console.warn("[WhatsApp] start() initialization warning:", err?.message || err);
+      setTimeout(() => {
+        this.start().catch(() => {});
+      }, 5000);
+    }
   }
 }
