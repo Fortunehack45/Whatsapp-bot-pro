@@ -27,5 +27,11 @@
   },
   "dependencies": {
     "qrcode": "^1.5.4"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys": true,
+    "esbuild": true,
+    "ffmpeg-static": true,
+    "protobufjs": true
   }
 }

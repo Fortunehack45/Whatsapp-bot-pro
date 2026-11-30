@@ -12,16 +12,21 @@ import QRCode from "qrcode";
 import path from "node:path";
 import fs from "node:fs";
 import { config, DmMessageStore } from "@bot/core";
+import os from "node:os";
 import { MessageHandler } from "./handlers/messageHandler.js";
 import { ReactionHandler } from "./handlers/reactionHandler.js";
 import { StatusHandler } from "./handlers/statusHandler.js";
 import { AntiDeleteHandler } from "./handlers/antiDeleteHandler.js";
 import { ViewOnceHandler } from "./handlers/viewOnceHandler.js";
 
+const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+
 export class WhatsAppClient {
   private static instance: WhatsAppClient | null = null;
   public sock: WASocket | null = null;
-  private authDir = path.resolve(process.cwd(), "auth/baileys_auth");
+  private authDir = isServerless
+    ? path.join(os.tmpdir(), "omni_bot_auth", "baileys_auth")
+    : path.resolve(process.cwd(), "auth/baileys_auth");
 
   public connectionStatus: "disconnected" | "connecting" | "connected" =
     "disconnected";

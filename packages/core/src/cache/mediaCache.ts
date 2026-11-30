@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 
 export interface CachedViewOnce {
   id: string;
@@ -12,11 +13,15 @@ export interface CachedViewOnce {
   mediaBuffer?: Buffer;
 }
 
+const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+
 export class MediaCache {
   private static viewOnceStore = new Map<string, CachedViewOnce>();
   private static readonly MAX_ENTRIES = 500;
   private static readonly TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-  private static readonly CACHE_DIR = path.resolve(process.cwd(), "auth/view_once_media");
+  private static readonly CACHE_DIR = isServerless
+    ? path.join(os.tmpdir(), "omni_bot_auth", "view_once_media")
+    : path.resolve(process.cwd(), "auth/view_once_media");
   private static initialized = false;
 
   private static init() {
