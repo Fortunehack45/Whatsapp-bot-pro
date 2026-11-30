@@ -76,6 +76,7 @@ export default async function handler(
         user: wa.activeUser,
         qrDataUrl: wa.latestQrDataUrl,
         latestPairingCode: wa.latestPairingCode,
+        sessionBase64: wa.latestSessionBase64,
         stats,
         config: {
           botName: config.botName,
@@ -298,6 +299,13 @@ export default async function handler(
           <div style="font-weight: 700; color: #34d399; font-size: 16px;">WhatsApp is Connected!</div>
           <div style="font-size: 13px; color: #94a3b8; margin-top: 4px;" id="connected-user-number">Ready to receive commands</div>
           <div style="font-size: 12px; color: #64748b; margin-top: 8px;">Type <code style="color: #38bdf8;">${config.botPrefix}help</code> or <code style="color: #38bdf8;">${config.botPrefix}ping</code> in WhatsApp!</div>
+          
+          <div id="session-export-box" style="margin-top: 14px; padding: 12px; background: #0b0f19; border-radius: 10px; border: 1px solid #1e293b; text-align: left;">
+            <div style="font-size: 12px; color: #cbd5e1; font-weight: 600; margin-bottom: 4px;">⚡ Vercel Persistent Session Token</div>
+            <div style="font-size: 11px; color: #94a3b8; margin-bottom: 8px;">Keep your WhatsApp bot permanently connected on Vercel across cold starts:</div>
+            <button class="copy-btn" id="btn-copy-session" onclick="copySessionData()" style="width: 100%; padding: 8px; font-weight: 600; background: #1f2937; border-color: #38bdf8; color: #38bdf8;">📋 Copy WA_SESSION_DATA for Vercel</button>
+            <div style="font-size: 10px; color: #64748b; margin-top: 6px;">Add to Vercel Settings &gt; Environment Variables as <code style="color: #34d399;">WA_SESSION_DATA</code>.</div>
+          </div>
         </div>
 
         <div id="connection-controls">
@@ -431,6 +439,10 @@ export default async function handler(
           }
         }
 
+        if (data.sessionBase64) {
+          window.sessionData = data.sessionBase64;
+        }
+
         if (data.stats) {
           document.getElementById('stat-uptime').textContent = data.stats.uptimeFormatted;
           document.getElementById('stat-ram').textContent = data.stats.memoryUsageMb.formatted;
@@ -492,6 +504,15 @@ export default async function handler(
       const code = document.getElementById('display-code').textContent.trim();
       navigator.clipboard.writeText(code);
       alert('Pairing code copied to clipboard: ' + code);
+    }
+
+    function copySessionData() {
+      if (window.sessionData) {
+        navigator.clipboard.writeText(window.sessionData);
+        alert('✅ Session data copied to clipboard!\n\nPaste this into your Vercel Project Settings > Environment Variables as "WA_SESSION_DATA" so your session stays active across deploys!');
+      } else {
+        alert('Session data is loading, please try again in a moment.');
+      }
     }
 
     setInterval(pollStatus, 2500);

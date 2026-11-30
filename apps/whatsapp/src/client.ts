@@ -34,6 +34,7 @@ export class WhatsAppClient {
   public latestQrDataUrl: string | null = null;
   public activeUser: { id?: string; name?: string } | null = null;
   public latestPairingCode: string | null = null;
+  public latestSessionBase64: string | null = null;
 
   public static getInstance(): WhatsAppClient {
     if (!this.instance) {
@@ -96,7 +97,28 @@ export class WhatsAppClient {
         fs.mkdirSync(this.authDir, { recursive: true });
       }
 
+      // Restore credentials from environment variable if present (useful for Vercel/Cloud deployments)
+      const sessionEnv = process.env.WA_SESSION_DATA || process.env.SESSION_ID;
+      const credsPath = path.join(this.authDir, "creds.json");
+      if (sessionEnv && !fs.existsSync(credsPath)) {
+        try {
+          const jsonStr = Buffer.from(sessionEnv.trim(), "base64").toString("utf8");
+          fs.writeFileSync(credsPath, jsonStr);
+          console.log("✅ [WhatsApp] Successfully restored credentials from WA_SESSION_DATA environment variable!");
+        } catch (e: any) {
+          console.warn("[WhatsApp] Could not restore from WA_SESSION_DATA:", e.message);
+        }
+      }
+
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+
+      // Cache existing session base64 if creds exist
+      if (fs.existsSync(credsPath)) {
+        try {
+          this.latestSessionBase64 = Buffer.from(fs.readFileSync(credsPath, "utf8")).toString("base64");
+        } catch (_) {}
+      }
+
       let version: [number, number, number] | undefined;
       try {
         const fetched = await fetchLatestBaileysVersion();
