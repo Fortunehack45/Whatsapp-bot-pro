@@ -31,6 +31,44 @@ const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNC
 const rawMessageCache = new Map<string, proto.IMessage>();
 const retryCounterCache = new Map<string, number>();
 const botSentMessageIds = new Set<string>();
+const lidToPnMap = new Map<string, string>();
+
+export function recordLidPnMapping(lid?: string | null, pn?: string | null) {
+  if (!lid || !pn) return;
+  const cleanLid = lid.split(":")[0];
+  const cleanPn = pn.split(":")[0];
+  if (cleanLid.endsWith("@lid") && cleanPn.endsWith("@s.whatsapp.net")) {
+    lidToPnMap.set(cleanLid, cleanPn);
+  }
+}
+
+export function resolvePreferredJid(jid: string, key?: any, ownerPhoneJid?: string, ownerLid?: string): string {
+  if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast") return jid;
+  const clean = jid.split(":")[0];
+
+  // If this is the owner's own LID ("Message yourself"), always map to owner's @s.whatsapp.net
+  if (ownerLid && clean === ownerLid.split(":")[0] && ownerPhoneJid) {
+    return ownerPhoneJid;
+  }
+
+  // If key carried senderPn for this @lid chat, record and use it so Signal stays on @s.whatsapp.net
+  if (clean.endsWith("@lid")) {
+    const senderPn = key?.senderPn || key?.participantPn;
+    if (senderPn && typeof senderPn === "string" && senderPn.includes("@s.whatsapp.net")) {
+      const normalizedPn = senderPn.split(":")[0].includes("@")
+        ? senderPn.split(":")[0]
+        : `${senderPn.split(":")[0]}@s.whatsapp.net`;
+      if (!key?.fromMe) {
+        recordLidPnMapping(clean, normalizedPn);
+        return normalizedPn;
+      }
+    }
+    const mapped = lidToPnMap.get(clean);
+    if (mapped) return mapped;
+  }
+
+  return jid;
+}
 
 export function trackBotSentMessage(id?: string | null) {
   if (!id) return;
@@ -212,10 +250,14 @@ export class WhatsAppClient {
         },
         browser: Browsers.ubuntu("Chrome"),
         syncFullHistory: false,
+        markOnlineOnConnect: false,
+        emitOwnEvents: true,
         generateHighQualityLinkPreview: true,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 30000,
+        maxMsgRetryCount: 5,
+        retryRequestDelayMs: 250,
         msgRetryCounterCache,
         // Crucial: getMessage satisfies WhatsApp retry receipts, eliminating "Waiting for this message"
         getMessage: async (key) => {
@@ -245,6 +287,18 @@ export class WhatsAppClient {
 
       // Handle credentials update
       this.sock.ev.on("creds.update", saveCreds);
+
+      // Learn LID <-> Phone JID mappings from contacts so 1-on-1 replies stay on consistent @s.whatsapp.net Signal sessions
+      this.sock.ev.on("contacts.upsert", (contacts) => {
+        for (const c of contacts) {
+          if (c.lid && c.id) recordLidPnMapping(c.lid, c.id);
+        }
+      });
+      this.sock.ev.on("contacts.update", (contacts) => {
+        for (const c of contacts) {
+          if ((c as any).lid && c.id) recordLidPnMapping((c as any).lid, c.id);
+        }
+      });
 
       // Handle connection updates (Pairing code & QR)
       this.sock.ev.on("connection.update", async (update) => {
@@ -370,6 +424,14 @@ export class WhatsAppClient {
       this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
         for (const msg of messages) {
           if (!msg.message || !msg.key.id) continue;
+
+          // Record LID <-> PN mapping from incoming stanza metadata
+          const kAny = msg.key as any;
+          if (kAny.senderLid && kAny.senderPn) recordLidPnMapping(kAny.senderLid, kAny.senderPn);
+          if (kAny.participantLid && kAny.participantPn) recordLidPnMapping(kAny.participantLid, kAny.participantPn);
+          if (!msg.key.fromMe && msg.key.remoteJid?.endsWith("@lid") && kAny.senderPn) {
+            recordLidPnMapping(msg.key.remoteJid, kAny.senderPn);
+          }
 
           // Always cache in retry map to satisfy Signal retry receipts
           cacheMessageForRetry(msg.key.id, msg.message);

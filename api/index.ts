@@ -304,6 +304,16 @@ export default async function handler(
     return res.end(JSON.stringify({ success: true, phoneNumber: phone, messages }));
   }
 
+  // 11b. Dedicated Saved View-Once Vault API
+  if (url === "/api/view-once" && req.method === "GET") {
+    const phone =
+      searchParams.get("phoneNumber") ||
+      (wa.activeUser?.id ? wa.activeUser.id.split(":")[0] : config.waPhoneNumber);
+    const items = phone ? FirebaseBotService.getSavedViewOnce(phone) : [];
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ success: true, phoneNumber: phone, items }));
+  }
+
   // 12. Saved Profile Pictures Gallery API
   if (url === "/api/pfps" && req.method === "GET") {
     const phone =
@@ -478,6 +488,11 @@ export default async function handler(
       <div>
         <div class="px-3 mb-1.5 text-[11px] font-medium text-gray-400 tracking-wide">Vault &amp; Media</div>
         <div class="space-y-0.5">
+          <button onclick="navigate('viewonce')" id="nav-viewonce" class="nav-item">
+            <i data-lucide="eye" class="w-4 h-4 text-gray-500"></i>
+            <span>Saved View-Once</span>
+            <span id="badge-viewonce" class="ml-auto text-[11px] font-semibold text-violetBrand-600 bg-violetBrand-50 px-1.5 py-0.2 rounded-md">0</span>
+          </button>
           <button onclick="navigate('vault')" id="nav-vault" class="nav-item">
             <i data-lucide="archive" class="w-4 h-4 text-gray-500"></i>
             <span>Deleted Messages</span>
@@ -529,8 +544,8 @@ export default async function handler(
   <!-- ================= MAIN VIEWPORT ================= -->
   <div class="flex-1 flex flex-col min-w-0 min-h-screen relative">
 
-    <!-- SHARED TOP HEADER BAR (Consistent across all 10 pages) -->
-    <header class="h-14 bg-canvas/90 backdrop-blur border-b border-hairline px-5 lg:px-7 flex items-center justify-between sticky top-0 z-20">
+    <!-- SHARED TOP HEADER BAR (Tight edge-to-edge margins, consistent across all 11 pages) -->
+    <header class="h-14 bg-canvas/90 backdrop-blur border-b border-hairline px-3 lg:px-4 flex items-center justify-between sticky top-0 z-20">
       <div class="flex items-center gap-3 min-w-0">
         <button onclick="toggleMobileSidebar(true)" class="lg:hidden p-1.5 rounded-lg hover:bg-gray-100 text-gray-600">
           <i data-lucide="panel-left" class="w-4 h-4"></i>
@@ -567,7 +582,7 @@ export default async function handler(
     </header>
 
     <!-- ================= PAGE 1: ANALYTICS (Flagship Screenrove Layout) ================= -->
-    <main id="page-analytics" class="page-view p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto pb-20">
+    <main id="page-analytics" class="page-view px-3 lg:px-4 py-4 space-y-4 w-full pb-20">
       <!-- Filter Bar (Matches Reference Pill Controls) -->
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
@@ -576,7 +591,7 @@ export default async function handler(
             <option value="7d">Last 7 days</option>
             <option value="24h">Last 24 hours</option>
           </select>
-          <select id="filter-number" onchange="onNumberChanged(this.value)" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
+          <select id="filter-number" onchange="onAnalyticsNumberFilterChanged(this.value)" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
             <option value="">All numbers</option>
           </select>
           <select id="filter-chat-type" onchange="loadRealAnalytics()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
@@ -618,14 +633,13 @@ export default async function handler(
             </div>
             <div>
               <div class="text-[12.5px] text-gray-500 mb-1 flex items-center gap-1">
-                <span>Deleted msgs vaulted</span>
-                <i data-lucide="info" class="w-3.5 h-3.5 text-gray-400"></i>
+                <span>View-Once saved</span>
               </div>
-              <div id="kpi-deleted" class="text-[26px] font-semibold text-gray-900 tracking-tight tabular-nums">0</div>
+              <button onclick="navigate('viewonce')" id="kpi-viewonce" class="text-[26px] font-semibold text-gray-900 hover:text-violetBrand-600 tracking-tight tabular-nums">0</button>
             </div>
             <div>
-              <div class="text-[12.5px] text-gray-500 mb-1">Saved HD profile pics</div>
-              <div id="kpi-pfps" class="text-[26px] font-semibold text-gray-900 tracking-tight tabular-nums">0</div>
+              <div class="text-[12.5px] text-gray-500 mb-1">Deleted msgs / Saved PFPs</div>
+              <div class="text-[26px] font-semibold text-gray-900 tracking-tight tabular-nums"><span id="kpi-deleted">0</span> <span class="text-gray-300 font-normal">/</span> <span id="kpi-pfps">0</span></div>
             </div>
           </div>
         </div>
@@ -784,7 +798,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 2: DASHBOARD OVERVIEW ================= -->
-    <main id="page-overview" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-overview" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[18px] font-semibold text-gray-900">Operational Overview</h2>
@@ -884,7 +898,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 3: CONNECTED NUMBERS ================= -->
-    <main id="page-numbers" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-numbers" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[18px] font-semibold text-gray-900">Connected WhatsApp Numbers</h2>
@@ -940,7 +954,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 4: AUTOMATIONS ================= -->
-    <main id="page-automations" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-automations" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div>
         <h2 class="text-[18px] font-semibold text-gray-900">Bot Automations</h2>
         <p class="text-[13px] text-gray-500">Control real-time background protections and automatic media recovery behaviors.</p>
@@ -994,7 +1008,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 5: CONTACT RULES ================= -->
-    <main id="page-rules" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-rules" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div>
         <h2 class="text-[18px] font-semibold text-gray-900">Per-Contact Command Rules</h2>
         <p class="text-[13px] text-gray-500">Turn OFF specific bot commands for individual WhatsApp contacts or group chats under your currently selected phone line.</p>
@@ -1038,8 +1052,26 @@ export default async function handler(
       </div>
     </main>
 
+    <!-- ================= PAGE 6A: SAVED VIEW-ONCE VAULT ================= -->
+    <main id="page-viewonce" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-[18px] font-semibold text-gray-900">Saved View-Once Media</h2>
+          <p class="text-[13px] text-gray-500">Every incoming View-Once photo, video, and voice note — plus any item saved via ❤️ reaction or <code class="font-mono text-violetBrand-600">.save</code> — is decrypted and archived here permanently.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <input id="viewonce-search" oninput="renderViewOnceItems()" type="text" placeholder="Filter by sender or caption..." class="pill px-3 py-1.5 w-52 focus:outline-none focus:border-violetBrand-600" />
+          <button onclick="loadSavedViewOnce()" class="pill px-3 py-1.5 font-medium flex items-center gap-1.5">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Refresh
+          </button>
+        </div>
+      </div>
+
+      <div id="viewonce-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"></div>
+    </main>
+
     <!-- ================= PAGE 6: DELETED MESSAGES VAULT ================= -->
-    <main id="page-vault" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-vault" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[18px] font-semibold text-gray-900">Deleted Messages &amp; View-Once Vault</h2>
@@ -1057,7 +1089,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 7: SAVED PFPS GALLERY ================= -->
-    <main id="page-pfps" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-pfps" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[18px] font-semibold text-gray-900">Saved Profile Pictures Gallery</h2>
@@ -1075,7 +1107,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 8: COMMANDS LIBRARY ================= -->
-    <main id="page-commands" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-commands" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[18px] font-semibold text-gray-900">Bot Commands Library</h2>
@@ -1088,7 +1120,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 9: ADMIN PANEL ================= -->
-    <main id="page-admin" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-admin" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[18px] font-semibold text-gray-900">Database &amp; Admin Panel</h2>
@@ -1158,7 +1190,7 @@ export default async function handler(
     </main>
 
     <!-- ================= PAGE 10: ACCOUNT & SETTINGS ================= -->
-    <main id="page-settings" class="page-view hidden p-5 lg:p-7 space-y-5 max-w-[1360px] w-full mx-auto">
+    <main id="page-settings" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div>
         <h2 class="text-[18px] font-semibold text-gray-900">Account &amp; Database Settings</h2>
         <p class="text-[13px] text-gray-500">Manage your Gmail account, Firebase cloud sync status, and Vercel deployment session export.</p>
@@ -1286,6 +1318,7 @@ export default async function handler(
       numbers: 'Connected Numbers',
       automations: 'Automations',
       rules: 'Contact Rules',
+      viewonce: 'Saved View-Once',
       vault: 'Deleted Messages',
       pfps: 'Saved PFPs',
       commands: 'Commands',
@@ -1314,8 +1347,10 @@ export default async function handler(
 
     let currentUser = JSON.parse(localStorage.getItem('omni_user') || 'null');
     let currentNumber = localStorage.getItem('omni_active_number') || '';
+    let analyticsNumberFilter = '';
     let isRegisterMode = false;
     let cachedNumbers = [];
+    let cachedViewOnce = [];
     let cachedVault = [];
     let cachedPfps = [];
     let latestAdminStats = null;
@@ -1356,6 +1391,8 @@ export default async function handler(
       }
 
       toggleMobileSidebar(false);
+      if (page === 'analytics') loadRealAnalytics();
+      if (page === 'viewonce') loadSavedViewOnce();
       if (page === 'vault') loadDeletedMessages();
       if (page === 'pfps') loadSavedPfps();
       if (page === 'admin') loadAdminData();
@@ -1439,10 +1476,15 @@ export default async function handler(
       });
     }
 
+    function onAnalyticsNumberFilterChanged(val) {
+      analyticsNumberFilter = val || '';
+      loadRealAnalytics();
+    }
+
     async function loadRealAnalytics() {
       try {
         const range = document.getElementById('filter-range')?.value || '30d';
-        const phone = document.getElementById('filter-number')?.value || '';
+        const phone = analyticsNumberFilter || '';
         const chatType = document.getElementById('filter-chat-type')?.value || 'all';
         const feature = document.getElementById('filter-feature')?.value || 'all';
         const qs = new URLSearchParams({ range, phoneNumber: phone, chatType, feature });
@@ -1458,9 +1500,11 @@ export default async function handler(
       // KPIs (100% real counts)
       document.getElementById('kpi-commands').textContent = (a.totalCommands || 0).toLocaleString();
       document.getElementById('kpi-lines').textContent = (a.linkedNumbersCount || 0).toLocaleString();
+      document.getElementById('kpi-viewonce').textContent = (a.totalSavedViewOnce || 0).toLocaleString();
       document.getElementById('kpi-deleted').textContent = (a.totalDeletedVaulted || 0).toLocaleString();
       document.getElementById('kpi-pfps').textContent = (a.totalSavedPfps || 0).toLocaleString();
 
+      document.getElementById('badge-viewonce').textContent = a.totalSavedViewOnce || 0;
       document.getElementById('badge-vault').textContent = a.totalDeletedVaulted || 0;
       document.getElementById('badge-pfps').textContent = a.totalSavedPfps || 0;
 
@@ -1469,7 +1513,6 @@ export default async function handler(
       if (!a.hasData) {
         funnelEl.innerHTML = '<div class="py-8 text-center text-[13px] text-gray-400">No command activity recorded yet.</div>';
       } else {
-        const total = Math.max(1, a.totalEvents);
         const rows = [
           { label: 'Music & Video downloads', count: a.mediaMix.media || 0, pct: a.mediaMix.mediaPct || 0 },
           { label: 'View-Once, Vault & PFPs', count: a.mediaMix.privacy || 0, pct: a.mediaMix.privacyPct || 0 },
@@ -1488,7 +1531,7 @@ export default async function handler(
         \`).join('');
       }
 
-      // Chat sources donut (show real slices only if data exists)
+      // Chat sources donut (resize AFTER un-hiding so Chart.js never draws at 0x0!)
       const hasChatData = a.hasData && (a.chatSources.group + a.chatSources.dm + a.chatSources.self > 0);
       document.getElementById('chat-source-empty').classList.toggle('hidden', hasChatData);
       document.getElementById('chat-source-content').classList.toggle('hidden', !hasChatData);
@@ -1497,10 +1540,10 @@ export default async function handler(
         document.getElementById('pct-dm').textContent = a.chatSources.dmPct + '%';
         document.getElementById('pct-self').textContent = a.chatSources.selfPct + '%';
         charts.source.data.datasets[0].data = [a.chatSources.group, a.chatSources.dm, a.chatSources.self];
-        charts.source.update();
+        requestAnimationFrame(() => { charts.source.resize(); charts.source.update(); });
       }
 
-      // Media mix donut (show real slices only if data exists)
+      // Media mix donut (resize AFTER un-hiding!)
       const hasMixData = a.hasData && (a.mediaMix.media + a.mediaMix.privacy + a.mediaMix.ai > 0);
       document.getElementById('media-mix-empty').classList.toggle('hidden', hasMixData);
       document.getElementById('media-mix-content').classList.toggle('hidden', !hasMixData);
@@ -1509,10 +1552,10 @@ export default async function handler(
         document.getElementById('pct-privacy').textContent = a.mediaMix.privacyPct + '%';
         document.getElementById('pct-ai').textContent = a.mediaMix.aiPct + '%';
         charts.mix.data.datasets[0].data = [a.mediaMix.media, a.mediaMix.privacy, a.mediaMix.ai];
-        charts.mix.update();
+        requestAnimationFrame(() => { charts.mix.resize(); charts.mix.update(); });
       }
 
-      // Activity line chart (show real line only if data exists)
+      // Activity line chart (resize AFTER un-hiding!)
       const hasTimelineData = a.hasData && (a.timeline.commands.some(v => v > 0) || a.timeline.vaults.some(v => v > 0));
       document.getElementById('activity-line-empty').classList.toggle('hidden', hasTimelineData);
       document.getElementById('activity-line-wrap').classList.toggle('hidden', !hasTimelineData);
@@ -1520,7 +1563,7 @@ export default async function handler(
         charts.line.data.labels = a.timeline.labels;
         charts.line.data.datasets[0].data = a.timeline.commands;
         charts.line.data.datasets[1].data = a.timeline.vaults;
-        charts.line.update();
+        requestAnimationFrame(() => { charts.line.resize(); charts.line.update(); });
       }
 
       renderAnalyticsCommandRows();
@@ -1647,9 +1690,10 @@ export default async function handler(
           if (!currentNumber && idx === 0) currentNumber = n.phoneNumber;
           const opt1 = new Option(\`+\${n.phoneNumber}\`, n.phoneNumber, false, currentNumber === n.phoneNumber);
           headerSel.add(opt1);
-          const opt2 = new Option(\`\${n.label || '+' + n.phoneNumber}\`, n.phoneNumber, false, currentNumber === n.phoneNumber);
+          const opt2 = new Option(\`\${n.label || '+' + n.phoneNumber}\`, n.phoneNumber, false, analyticsNumberFilter === n.phoneNumber);
           filterSel.add(opt2);
         });
+        filterSel.value = analyticsNumberFilter;
 
         if (cachedNumbers.length === 0) {
           headerSel.innerHTML = '<option value="">No number linked</option>';
@@ -1692,11 +1736,90 @@ export default async function handler(
       if (num !== undefined) currentNumber = num;
       localStorage.setItem('omni_active_number', currentNumber);
       document.getElementById('header-number-select').value = currentNumber;
-      document.getElementById('filter-number').value = currentNumber;
-      loadRealAnalytics();
+      loadSavedViewOnce();
       loadDeletedMessages();
       loadSavedPfps();
       renderActiveContactRules();
+    }
+
+    async function loadSavedViewOnce() {
+      try {
+        const res = await fetch('/api/view-once?phoneNumber=' + encodeURIComponent(currentNumber || ''));
+        const data = await res.json();
+        cachedViewOnce = data.items || [];
+        renderViewOnceItems();
+      } catch (_) {}
+    }
+
+    function renderViewOnceItems() {
+      const grid = document.getElementById('viewonce-grid');
+      if (!grid) return;
+      const q = (document.getElementById('viewonce-search')?.value || '').toLowerCase();
+      const filtered = cachedViewOnce.filter(v =>
+        (v.senderNumber || '').toLowerCase().includes(q) ||
+        (v.caption || '').toLowerCase().includes(q) ||
+        (v.mediaType || '').toLowerCase().includes(q)
+      );
+
+      if (filtered.length === 0) {
+        grid.innerHTML = \`
+          <div class="card p-10 text-center col-span-full">
+            <i data-lucide="eye" class="w-9 h-9 text-violetBrand-400 mx-auto mb-2.5"></i>
+            <div class="text-[14.5px] font-semibold text-gray-900">No View-Once Media Saved Yet</div>
+            <p class="text-[12.5px] text-gray-500 max-w-md mx-auto mt-1">New View-Once photos, videos, and voice notes sent to +\${currentNumber || 'your number'} are automatically decrypted and saved here — and delivered to your personal WhatsApp chat.</p>
+          </div>
+        \`;
+        lucide.createIcons();
+        return;
+      }
+
+      grid.innerHTML = filtered.map((v, idx) => {
+        let mediaHtml = '';
+        let dlExt = 'jpg';
+        let dataMime = 'image/jpeg';
+        if (v.mediaType === 'image') {
+          mediaHtml = \`<div onclick="openViewOnceLightbox(\${idx})" class="aspect-video bg-gray-100 overflow-hidden cursor-pointer"><img src="data:image/jpeg;base64,\${v.mediaBase64}" class="w-full h-full object-cover hover:scale-105 transition duration-200" alt="View-Once Photo" /></div>\`;
+        } else if (v.mediaType === 'video') {
+          dlExt = 'mp4';
+          dataMime = 'video/mp4';
+          mediaHtml = \`<div class="aspect-video bg-black flex items-center justify-center"><video src="data:video/mp4;base64,\${v.mediaBase64}" controls class="w-full h-full"></video></div>\`;
+        } else {
+          dlExt = 'ogg';
+          dataMime = 'audio/ogg';
+          mediaHtml = \`<div class="p-4 bg-canvas flex items-center justify-center"><audio src="data:audio/ogg;base64,\${v.mediaBase64}" controls class="w-full"></audio></div>\`;
+        }
+
+        return \`
+          <div class="card overflow-hidden flex flex-col justify-between">
+            \${mediaHtml}
+            <div class="p-3.5 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[12.5px] font-semibold text-gray-900 truncate">+\${v.senderNumber}</span>
+                <span class="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-violetBrand-50 text-violetBrand-700 uppercase">\${v.mediaType}</span>
+              </div>
+              \${v.caption ? \`<p class="text-[12px] text-gray-600 line-clamp-2">\${v.caption}</p>\` : ''}
+              <div class="text-[11px] text-gray-400">\${new Date(v.savedAt || v.timestamp).toLocaleString()}</div>
+              <a href="data:\${dataMime};base64,\${v.mediaBase64}" download="viewonce_\${v.senderNumber}_\${v.id}.\${dlExt}" class="block w-full text-center py-1.5 rounded-lg bg-violetBrand-50 hover:bg-violetBrand-100 text-violetBrand-700 text-[12px] font-semibold transition">
+                Download \${v.mediaType.toUpperCase()}
+              </a>
+            </div>
+          </div>
+        \`;
+      }).join('');
+      lucide.createIcons();
+    }
+
+    function openViewOnceLightbox(idx) {
+      const v = cachedViewOnce[idx];
+      if (!v || v.mediaType !== 'image') return;
+      const src = 'data:image/jpeg;base64,' + v.mediaBase64;
+      document.getElementById('lightbox-img').src = src;
+      document.getElementById('lightbox-title').textContent = 'View-Once from +' + v.senderNumber;
+      document.getElementById('lightbox-date').textContent = new Date(v.savedAt || v.timestamp).toLocaleString();
+      const dl = document.getElementById('lightbox-download');
+      dl.href = src;
+      dl.download = 'viewonce_' + v.senderNumber + '.jpg';
+      document.getElementById('pfp-lightbox').classList.remove('hidden');
     }
 
     async function toggleAutomation(key) {

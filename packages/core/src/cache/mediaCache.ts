@@ -8,7 +8,7 @@ export interface CachedViewOnce {
   fromChatJid: string;
   timestamp: number;
   messagePayload: any; // Raw proto.IMessage containing viewOnce
-  mediaType: "image" | "video";
+  mediaType: "image" | "video" | "audio";
   caption?: string;
   mediaBuffer?: Buffer;
 }

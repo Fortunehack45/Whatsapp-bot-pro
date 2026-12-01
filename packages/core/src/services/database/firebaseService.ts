@@ -53,6 +53,19 @@ export interface SavedPfpRecord {
   caption?: string;
 }
 
+export interface SavedViewOnceRecord {
+  id: string;
+  phoneNumber: string;
+  senderJid: string;
+  senderNumber: string;
+  fromChatJid: string;
+  mediaType: "image" | "video" | "audio";
+  mediaBase64: string;
+  caption?: string;
+  timestamp: number;
+  savedAt: number;
+}
+
 export type ChatSourceType = "group" | "dm" | "self";
 export type FeatureCategory = "media" | "privacy" | "ai" | "other";
 
@@ -69,6 +82,7 @@ interface BotDatabaseSchema {
   users: Record<string, UserRecord>;
   numbers: Record<string, LinkedNumberRecord>;
   deletedMessages: Record<string, DeletedMessageRecord[]>;
+  savedViewOnce: Record<string, SavedViewOnceRecord[]>;
   savedPfps: Record<string, SavedPfpRecord[]>;
   events: AnalyticsEventRecord[];
   stats: {
@@ -107,6 +121,7 @@ export class FirebaseBotService {
     users: {},
     numbers: {},
     deletedMessages: {},
+    savedViewOnce: {},
     savedPfps: {},
     events: [],
     stats: { commandsExecuted: 0, commandBreakdown: {}, lastReset: Date.now() },
@@ -144,6 +159,7 @@ export class FirebaseBotService {
           users: parsed.users || {},
           numbers: parsed.numbers || {},
           deletedMessages: parsed.deletedMessages || {},
+          savedViewOnce: parsed.savedViewOnce || {},
           savedPfps: parsed.savedPfps || {},
           events: Array.isArray(parsed.events) ? parsed.events : [],
           stats: {
@@ -189,6 +205,7 @@ export class FirebaseBotService {
           users: { ...this.db.users, ...(res.data.users || {}) },
           numbers: { ...this.db.numbers, ...(res.data.numbers || {}) },
           deletedMessages: { ...this.db.deletedMessages, ...(res.data.deletedMessages || {}) },
+          savedViewOnce: { ...this.db.savedViewOnce, ...(res.data.savedViewOnce || {}) },
           savedPfps: { ...this.db.savedPfps, ...(res.data.savedPfps || {}) },
           events: Array.isArray(res.data.events) ? res.data.events : this.db.events,
           stats: {
@@ -476,6 +493,55 @@ export class FirebaseBotService {
   }
 
   /**
+   * Store a decrypted View-Once photo, video, or voice note in the dedicated View-Once Vault
+   */
+  public static async saveViewOnceMedia(
+    phoneNumber: string,
+    item: Omit<SavedViewOnceRecord, "phoneNumber" | "savedAt">
+  ): Promise<SavedViewOnceRecord> {
+    this.init();
+    const cleanNumber = phoneNumber.replace(/\D/g, "");
+    if (!this.db.savedViewOnce) this.db.savedViewOnce = {};
+    if (!this.db.savedViewOnce[cleanNumber]) this.db.savedViewOnce[cleanNumber] = [];
+
+    const record: SavedViewOnceRecord = {
+      ...item,
+      phoneNumber: cleanNumber,
+      savedAt: Date.now(),
+    };
+
+    const existingIdx = this.db.savedViewOnce[cleanNumber].findIndex((v) => v.id === record.id);
+    if (existingIdx !== -1) {
+      this.db.savedViewOnce[cleanNumber][existingIdx] = record;
+    } else {
+      this.db.savedViewOnce[cleanNumber].unshift(record);
+      if (this.db.savedViewOnce[cleanNumber].length > 150) {
+        this.db.savedViewOnce[cleanNumber].pop();
+      }
+      this.recordEvent({
+        type: "viewonce",
+        phoneNumber: cleanNumber,
+        chatType: record.fromChatJid.endsWith("@g.us") ? "group" : "dm",
+        category: "privacy",
+        command: "save",
+        timestamp: record.savedAt,
+      });
+    }
+
+    this.persist();
+    return record;
+  }
+
+  /**
+   * Get saved View-Once items for a specific WhatsApp number
+   */
+  public static getSavedViewOnce(phoneNumber: string): SavedViewOnceRecord[] {
+    this.init();
+    const cleanNumber = phoneNumber.replace(/\D/g, "");
+    return this.db.savedViewOnce?.[cleanNumber] || [];
+  }
+
+  /**
    * Store a saved profile picture under the WhatsApp number's gallery
    */
   public static async saveProfilePicture(
@@ -744,6 +810,9 @@ export class FirebaseBotService {
     const totalDeletedStored = phone
       ? (this.db.deletedMessages[phone] || []).length
       : Object.values(this.db.deletedMessages).reduce((a, b) => a + b.length, 0);
+    const totalViewOnceStored = phone
+      ? (this.db.savedViewOnce?.[phone] || []).length
+      : Object.values(this.db.savedViewOnce || {}).reduce((a, b) => a + b.length, 0);
     const totalPfpsStored = phone
       ? (this.db.savedPfps[phone] || []).length
       : Object.values(this.db.savedPfps).reduce((a, b) => a + b.length, 0);
@@ -754,6 +823,7 @@ export class FirebaseBotService {
       totalCommands: commandEvents.length,
       linkedNumbersCount: phone ? (this.db.numbers[phone] ? 1 : 0) : allNumbers.length,
       totalDeletedVaulted: totalDeletedStored,
+      totalSavedViewOnce: totalViewOnceStored,
       totalSavedPfps: totalPfpsStored,
       vaultEventsInWindow: vaultEvents.length,
       pfpEventsInWindow: pfpEvents.length,
@@ -788,6 +858,11 @@ export class FirebaseBotService {
       totalDeleted += list.length;
     }
 
+    let totalViewOnce = 0;
+    for (const list of Object.values(this.db.savedViewOnce || {})) {
+      totalViewOnce += list.length;
+    }
+
     let totalPfps = 0;
     for (const list of Object.values(this.db.savedPfps)) {
       totalPfps += list.length;
@@ -800,6 +875,7 @@ export class FirebaseBotService {
       totalUsers,
       totalNumbers,
       totalDeletedMessages: totalDeleted,
+      totalSavedViewOnce: totalViewOnce,
       totalSavedPfps: totalPfps,
       totalCommandsExecuted: this.db.stats.commandsExecuted,
       commandBreakdown: this.db.stats.commandBreakdown,

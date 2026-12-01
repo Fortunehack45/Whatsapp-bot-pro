@@ -2,7 +2,8 @@ import { proto, WAMessage, WASocket } from "@whiskeysockets/baileys";
 import { MediaCache, DmMessageStore, config } from "@bot/core";
 import { ViewOnceHandler } from "./viewOnceHandler.js";
 
-const HEART_EMOJIS = ["❤️", "❤", "💖", "💕", "💗", "💓", "💘", "😍", "✨", "🔥"];
+const HEART_EMOJIS = ["❤️", "❤", "💖", "💕", "💗", "💓", "💘", "😍", "✨", "🔥", "👀", "💾", "📌"];
+const recentReactions = new Map<string, number>();
 
 export class ReactionHandler {
   /**
@@ -59,6 +60,18 @@ export class ReactionHandler {
     if (!emoji || !key.id) return;
 
     const targetMsgId = key.id;
+
+    // Deduplicate when Baileys emits both messages.reaction and messages.upsert for the same reaction
+    const dedupKey = `${targetMsgId}:${emoji}:${isFromMe}`;
+    const lastSeen = recentReactions.get(dedupKey);
+    if (lastSeen && Date.now() - lastSeen < 5000) {
+      return;
+    }
+    recentReactions.set(dedupKey, Date.now());
+    if (recentReactions.size > 500) {
+      const oldest = recentReactions.keys().next().value;
+      if (oldest) recentReactions.delete(oldest);
+    }
 
     console.log(
       `[Reaction] Emoji '${emoji}' on message ${targetMsgId} by ${reactorJid} (fromMe: ${isFromMe})`
