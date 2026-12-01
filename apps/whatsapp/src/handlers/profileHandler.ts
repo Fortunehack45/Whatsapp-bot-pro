@@ -1,7 +1,7 @@
 import { WASocket } from "@whiskeysockets/baileys";
 import axios from "axios";
 import { config, FirebaseBotService } from "@bot/core";
-import { cacheMessageForRetry } from "../client.js";
+import { cacheMessageForRetry, getOwnerSelfJid } from "../client.js";
 
 export class ProfileHandler {
   /**
@@ -77,7 +77,7 @@ export class ProfileHandler {
       }
 
       // 2. Also save a copy straight into the user's personal chat with themselves ("Message yourself")
-      const ownerPhoneJid = ownerNumber ? `${ownerNumber}@s.whatsapp.net` : "";
+      const ownerPhoneJid = getOwnerSelfJid(sock);
       if (ownerPhoneJid && chatJid !== ownerPhoneJid) {
         try {
           const selfCopy = await sock.sendMessage(ownerPhoneJid, {

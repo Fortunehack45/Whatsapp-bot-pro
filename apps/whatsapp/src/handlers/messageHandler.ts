@@ -24,7 +24,14 @@ import {
 import { ViewOnceHandler } from "./viewOnceHandler.js";
 import { GroupHandler } from "./groupHandler.js";
 import { ProfileHandler } from "./profileHandler.js";
-import { cacheMessageForRetry, isBotSentMessage, resolvePreferredJid } from "../client.js";
+import {
+  cacheMessageForRetry,
+  getCachedRawMessage,
+  getOwnerSelfJid,
+  isBotSentMessage,
+  resolvePreferredJid,
+  WhatsAppClient,
+} from "../client.js";
 
 export class MessageHandler {
   /**
@@ -97,7 +104,7 @@ export class MessageHandler {
     const ownerNumber = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
     const ownerLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
     const ownerPhoneJid = ownerNumber ? `${ownerNumber}@s.whatsapp.net` : "";
-    const selfChatJid = ownerPhoneJid || ownerLid;
+    const selfChatJid = getOwnerSelfJid(sock);
 
     // Normalize chatJid:
     // Resolve @lid to @s.whatsapp.net when mapping is known (self-chat or 1-on-1 DM with senderPn)
@@ -667,47 +674,32 @@ export class MessageHandler {
           }
 
           // Resolve target private JID for the user who typed .save
-          // If the bot owner typed .save: deliver to their personal "Message yourself" chat
-          // If another user typed .save: deliver to their 1-on-1 private chat with the bot
           const targetPrivateJid = msg.key.fromMe
             ? selfChatJid
-            : (senderJid.includes("@") ? senderJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : senderJid);
+            : (senderJid.includes("@") ? senderJid.split(":")[0] : senderJid);
 
-          // 1. Look up in MediaCache
+          // 1. Look up in MediaCache (only keep if it actually has a buffer or decryptable mediaKey)
           let cached = MediaCache.getViewOnce(quotedId);
-
-          // 2. If not found in cache, extract media from quotedMessage (works even if WhatsApp stripped viewOnce flag on quote!)
-          if (!cached && quotedInfo?.quotedMessage) {
-            const extracted =
-              ViewOnceHandler.extractViewOnce({
-                key: { id: quotedId, remoteJid: chatJid },
-                message: quotedInfo.quotedMessage,
-              } as any) ||
-              ViewOnceHandler.extractQuotedMedia(quotedInfo.quotedMessage);
-
-            if (extracted) {
-              cached = {
-                id: quotedId,
-                senderJid: quotedInfo.participant || senderJid,
-                fromChatJid: chatJid,
-                timestamp: Date.now(),
-                messagePayload: {
-                  key: { id: quotedId, remoteJid: chatJid },
-                  message: extracted.innerPayload,
-                },
-                mediaType: extracted.mediaType,
-                caption: extracted.caption,
-              };
-              MediaCache.setViewOnce(cached);
+          if (cached && !cached.mediaBuffer) {
+            const rawMedia =
+              cached.messagePayload?.message?.imageMessage ||
+              cached.messagePayload?.message?.videoMessage ||
+              cached.messagePayload?.message?.ptvMessage ||
+              cached.messagePayload?.message?.audioMessage;
+            if (!ViewOnceHandler.hasDecryptableMedia(rawMedia)) {
+              MediaCache.deleteViewOnce(quotedId);
+              cached = undefined;
             }
           }
 
-          // 3. Fallback: check DmMessageStore
+          // 2. Fallback: check DmMessageStore (has full original incoming stanza before quote stripping!)
           if (!cached) {
             const dmMsg = DmMessageStore.get(quotedId);
             if (dmMsg?.rawMessage) {
-              const extracted = ViewOnceHandler.extractViewOnce(dmMsg.rawMessage);
-              if (extracted) {
+              const extracted =
+                ViewOnceHandler.extractViewOnce(dmMsg.rawMessage) ||
+                ViewOnceHandler.extractQuotedMedia(dmMsg.rawMessage.message);
+              if (extracted && ViewOnceHandler.hasDecryptableMedia(extracted.rawMedia)) {
                 cached = {
                   id: quotedId,
                   senderJid: dmMsg.senderJid,
@@ -725,18 +717,87 @@ export class MessageHandler {
             }
           }
 
+          // 3. Fallback: check persistent 3,000-message raw Signal retry cache (covers group & DM View-Once!)
           if (!cached) {
+            const rawMsg = getCachedRawMessage(quotedId);
+            if (rawMsg) {
+              const extracted =
+                ViewOnceHandler.extractViewOnce({
+                  key: { id: quotedId, remoteJid: chatJid },
+                  message: rawMsg,
+                } as any) ||
+                ViewOnceHandler.extractQuotedMedia(rawMsg);
+              if (extracted && ViewOnceHandler.hasDecryptableMedia(extracted.rawMedia)) {
+                cached = {
+                  id: quotedId,
+                  senderJid: quotedInfo.participant || senderJid,
+                  fromChatJid: chatJid,
+                  timestamp: Date.now(),
+                  messagePayload: {
+                    key: { id: quotedId, remoteJid: chatJid },
+                    message: extracted.innerPayload,
+                  },
+                  mediaType: extracted.mediaType,
+                  caption: extracted.caption,
+                };
+                MediaCache.setViewOnce(cached);
+              }
+            }
+          }
+
+          // 4. Fallback: check quotedMessage ONLY IF WhatsApp included a real decryptable mediaKey
+          if (!cached && quotedInfo?.quotedMessage) {
+            const extracted =
+              ViewOnceHandler.extractViewOnce({
+                key: { id: quotedId, remoteJid: chatJid },
+                message: quotedInfo.quotedMessage,
+              } as any) ||
+              ViewOnceHandler.extractQuotedMedia(quotedInfo.quotedMessage);
+
+            if (extracted && ViewOnceHandler.hasDecryptableMedia(extracted.rawMedia)) {
+              cached = {
+                id: quotedId,
+                senderJid: quotedInfo.participant || senderJid,
+                fromChatJid: chatJid,
+                timestamp: Date.now(),
+                messagePayload: {
+                  key: { id: quotedId, remoteJid: chatJid },
+                  message: extracted.innerPayload,
+                },
+                mediaType: extracted.mediaType,
+                caption: extracted.caption,
+              };
+              MediaCache.setViewOnce(cached);
+            }
+          }
+
+          if (!cached) {
+            const wasStub = ViewOnceHandler.wasReceivedAsStub(quotedId);
+            const pairedProfile = WhatsAppClient.getInstance().pairedProfile;
+            if (wasStub || pairedProfile === "legacy-chrome") {
+              return sock.sendMessage(
+                chatJid,
+                {
+                  text:
+                    `⚠️ *WhatsApp Withheld the View-Once Encryption Key on This Session*\n\n` +
+                    `WhatsApp's server strips View-Once media keys from sessions paired as *Chrome Web* (and from quoted replies).\n\n` +
+                    `✅ *Fix it permanently in 15 seconds:*\n` +
+                    `1. Open your OmniBot Dashboard → *Saved View-Once* (or *Connected Numbers*)\n` +
+                    `2. Click *"Re-Link as Android Companion"*\n` +
+                    `3. Enter the new 8-digit pairing code in WhatsApp → Linked Devices.\n\n` +
+                    `_Once re-linked in Android Companion mode, every new View-Once is decrypted instantly and saved to both your personal DM and Dashboard!_`,
+                },
+                { quoted: msg }
+              );
+            }
+
             return sock.sendMessage(
               chatJid,
               {
                 text:
                   `❌ *View-Once media could not be recovered.*\n\n` +
-                  `💡 *Why this happens:*\n` +
-                  `• Older view-once messages sent before the bot was online expire on WhatsApp servers once opened.\n` +
-                  `• WhatsApp excludes encryption keys when a view-once message is quoted/replied to.\n\n` +
-                  `✨ *Good news:*\n` +
-                  `• Any new incoming View-Once photo or video is now *automatically saved* directly to your private chat upon arrival!\n` +
-                  `• You can also react with ❤️ directly on any new View-Once message to resend it to yourself anytime!`,
+                  `WhatsApp strips encryption keys from quoted replies and expired View-Once messages sent before the bot was online.\n` +
+                  `Any *new* View-Once photo, video, or voice note sent while the bot is connected is automatically decrypted and saved to your personal DM + Dashboard!`,
               },
               { quoted: msg }
             );
@@ -757,7 +818,7 @@ export class MessageHandler {
             } else {
               await sock.sendMessage(
                 chatJid,
-                { text: "🔒 View-Once media decrypted & sent to your private chat!" },
+                { text: "🔒 View-Once media decrypted & sent to your private chat + Dashboard!" },
                 { quoted: msg }
               );
             }
@@ -766,8 +827,8 @@ export class MessageHandler {
               chatJid,
               {
                 text:
-                  `❌ Failed to decrypt View-Once media (media token expired on WhatsApp servers).\n` +
-                  `New incoming view-once messages are now automatically saved to your personal chat upon arrival!`,
+                  `❌ Could not decrypt this View-Once media (WhatsApp media key unavailable or expired on server).\n` +
+                  `If this keeps happening on new View-Once messages, re-link your session in Android Companion mode from Dashboard → Saved View-Once.`,
               },
               { quoted: msg }
             );

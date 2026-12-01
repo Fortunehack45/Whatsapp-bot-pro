@@ -4,6 +4,7 @@ import { encryptDesEcbBase64, decryptDesEcbBase64 } from "../utils/desEcb.js";
 import { JioSaavnService } from "../services/music/jiosaavn.js";
 import { AntiSpamEngine } from "../utils/antiSpam.js";
 import { FirebaseBotService } from "../services/database/firebaseService.js";
+import { MediaCache } from "../cache/mediaCache.js";
 
 test("Pure TS DES-ECB encrypts and decrypts JioSaavn URLs accurately", () => {
   const sampleUrl = "https://aac.saavncdn.com/420/sample_track_320.mp4";
@@ -130,4 +131,39 @@ test("FirebaseBotService supports multi-user auth, multi-number vault, PFPs, and
   const stats = FirebaseBotService.getAdminStats();
   assert.ok(stats.totalUsers >= 2);
   assert.ok(stats.totalNumbers >= 1);
+});
+
+test("MediaCache preserves Uint8Array/Buffer mediaKey intact across disk JSON round-trip", () => {
+  const id = `vo_buf_roundtrip_${Date.now()}`;
+  const key = Buffer.from("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "hex");
+  const payload = {
+    key: { id, remoteJid: "123@lid" },
+    message: {
+      imageMessage: {
+        mimetype: "image/jpeg",
+        mediaKey: new Uint8Array(key),
+        directPath: "/v/test.enc",
+      },
+    },
+  };
+
+  MediaCache.setViewOnce({
+    id,
+    senderJid: "123@lid",
+    fromChatJid: "123@lid",
+    timestamp: Date.now(),
+    messagePayload: payload,
+    mediaType: "image",
+    caption: "Roundtrip test",
+  });
+
+  // Simulate full restart by clearing in-memory cache and reloading from disk JSON
+  MediaCache.clearMemoryForTest();
+  const reloaded = MediaCache.getViewOnce(id);
+  assert.ok(reloaded, "Reloaded entry must exist");
+  const reloadedKey = reloaded.messagePayload?.message?.imageMessage?.mediaKey;
+  assert.ok(Buffer.isBuffer(reloadedKey), "mediaKey must reload as a real Buffer, not plain object");
+  assert.strictEqual(reloadedKey.toString("hex"), key.toString("hex"));
+
+  MediaCache.deleteViewOnce(id);
 });

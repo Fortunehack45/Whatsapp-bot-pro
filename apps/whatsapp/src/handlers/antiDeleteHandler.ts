@@ -6,7 +6,7 @@ import {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { config, DmMessageStore, FirebaseBotService } from "@bot/core";
-import { cacheMessageForRetry } from "../client.js";
+import { cacheMessageForRetry, getOwnerSelfJid } from "../client.js";
 
 const silentLogger = pino({ level: "silent" });
 
@@ -50,9 +50,7 @@ export class AntiDeleteHandler {
 
     // Determine recipient private chat (Owner phone JID preferred to prevent "Waiting for this message")
     const ownerPhone = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
-    const ownerLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
-    const ownerPhoneJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : "";
-    const recipientJid = ownerPhoneJid || ownerLid || chatJid;
+    const recipientJid = getOwnerSelfJid(sock) || chatJid;
 
     const senderNumber = cached.senderJid.split("@")[0].split(":")[0];
     const sentTime = new Date(cached.timestamp).toLocaleTimeString();

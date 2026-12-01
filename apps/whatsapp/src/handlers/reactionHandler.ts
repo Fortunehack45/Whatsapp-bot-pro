@@ -1,7 +1,7 @@
 import { proto, WAMessage, WASocket } from "@whiskeysockets/baileys";
 import { MediaCache, DmMessageStore, config } from "@bot/core";
 import { ViewOnceHandler } from "./viewOnceHandler.js";
-import { getCachedRawMessage } from "../client.js";
+import { getCachedRawMessage, getOwnerSelfJid, WhatsAppClient } from "../client.js";
 
 const HEART_EMOJIS = ["❤️", "❤", "💖", "💕", "💗", "💓", "💘", "😍", "✨", "🔥", "👀", "💾", "📌"];
 const recentReactions = new Map<string, number>();
@@ -80,8 +80,19 @@ export class ReactionHandler {
 
     // Check if reacted with a Heart/Love emoji
     if (HEART_EMOJIS.includes(emoji)) {
-      // 1. Look up in MediaCache
+      // 1. Look up in MediaCache (only accept if it has a real buffer or decryptable mediaKey)
       let cached = MediaCache.getViewOnce(targetMsgId);
+      if (cached && !cached.mediaBuffer) {
+        const rawMedia =
+          cached.messagePayload?.message?.imageMessage ||
+          cached.messagePayload?.message?.videoMessage ||
+          cached.messagePayload?.message?.ptvMessage ||
+          cached.messagePayload?.message?.audioMessage;
+        if (!ViewOnceHandler.hasDecryptableMedia(rawMedia)) {
+          MediaCache.deleteViewOnce(targetMsgId);
+          cached = undefined;
+        }
+      }
 
       // 2. Fallback: check DmMessageStore if MediaCache didn't have it
       if (!cached) {
@@ -90,7 +101,7 @@ export class ReactionHandler {
           const extracted =
             ViewOnceHandler.extractViewOnce(dmMsg.rawMessage) ||
             ViewOnceHandler.extractQuotedMedia(dmMsg.rawMessage.message);
-          if (extracted) {
+          if (extracted && ViewOnceHandler.hasDecryptableMedia(extracted.rawMedia)) {
             cached = {
               id: targetMsgId,
               senderJid: dmMsg.senderJid,
@@ -108,14 +119,14 @@ export class ReactionHandler {
         }
       }
 
-      // 3. Fallback: check the 3,000-message raw Signal retry cache (covers group View-Once too!)
+      // 3. Fallback: check the 3,000-message persistent raw Signal retry cache (covers group View-Once too!)
       if (!cached) {
         const rawMsg = getCachedRawMessage(targetMsgId);
         if (rawMsg) {
           const extracted =
             ViewOnceHandler.extractViewOnce({ key, message: rawMsg } as WAMessage) ||
             ViewOnceHandler.extractQuotedMedia(rawMsg);
-          if (extracted) {
+          if (extracted && ViewOnceHandler.hasDecryptableMedia(extracted.rawMedia)) {
             cached = {
               id: targetMsgId,
               senderJid: key.participant || key.remoteJid || reactorJid,
@@ -133,17 +144,12 @@ export class ReactionHandler {
         }
       }
 
-      if (cached) {
-        // Resolve private chat of the user who reacted
-        // If bot owner reacted: deliver to their personal "Message yourself" chat
-        // If another user reacted: deliver to their 1-on-1 private DM
-        const ownerPhone = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
-        const ownerLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
-        const ownerPhoneJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : "";
+      const ownerSelfJid = getOwnerSelfJid(sock);
 
+      if (cached) {
         const targetPrivateJid = isFromMe
-          ? (ownerPhoneJid || ownerLid)
-          : (reactorJid.includes("@") ? reactorJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : reactorJid);
+          ? ownerSelfJid
+          : (reactorJid.includes("@") ? reactorJid.split(":")[0] : reactorJid);
 
         console.log(
           `[Reaction] ❤️ Heart reaction on View-Once ${targetMsgId}. Delivering secretly to private chat ${targetPrivateJid}...`
@@ -156,7 +162,6 @@ export class ReactionHandler {
         );
 
         if (success) {
-          // Send acknowledgement reaction on the reacted message
           try {
             if (key.remoteJid) {
               await sock.sendMessage(key.remoteJid, {
@@ -168,7 +173,6 @@ export class ReactionHandler {
             }
           } catch (_) {}
 
-          // If reacted in a group chat, notify the user discreetly to check their private DM
           if (key.remoteJid?.endsWith("@g.us")) {
             const userPhone = targetPrivateJid.split("@")[0];
             try {
@@ -179,6 +183,24 @@ export class ReactionHandler {
             } catch (_) {}
           }
         }
+      } else if (ViewOnceHandler.wasReceivedAsStub(targetMsgId) && isFromMe && ownerSelfJid) {
+        // WhatsApp server withheld View-Once keys because the session was paired as Chrome Web
+        const profile = WhatsAppClient.getInstance().pairedProfile;
+        console.warn(
+          `[Reaction] View-Once ${targetMsgId} arrived as a server-withheld stub (pairedProfile=${profile}).`
+        );
+        try {
+          await sock.sendMessage(ownerSelfJid, {
+            text:
+              `⚠️ *[${config.botName}] WhatsApp Blocked View-Once Keys on This Session*\n\n` +
+              `WhatsApp withheld the media encryption key for that View-Once message because this bot was previously linked as a *Chrome Web* browser.\n\n` +
+              `✅ *How to fix it permanently (takes 15 seconds):*\n` +
+              `1. Open your Dashboard → *Saved View-Once* (or *Connected Numbers*)\n` +
+              `2. Click *"Re-Link as Android Companion"*\n` +
+              `3. Enter the new 8-digit pairing code in WhatsApp → Linked Devices.\n\n` +
+              `_Your Dashboard data, saved PFPs, and settings will NOT be deleted._`,
+          });
+        } catch (_) {}
       } else {
         console.log(
           `[Reaction] Target message ${targetMsgId} not found in View-Once or DM store.`

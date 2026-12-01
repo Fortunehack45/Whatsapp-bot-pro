@@ -103,6 +103,8 @@ export default async function handler(
       JSON.stringify({
         status: wa.connectionStatus,
         user: wa.activeUser,
+        pairedProfile: wa.pairedProfile,
+        viewOnceStubCount: wa.viewOnceStubCount,
         qrDataUrl: wa.latestQrDataUrl,
         latestPairingCode: wa.latestPairingCode,
         sessionBase64: wa.latestSessionBase64,
@@ -188,6 +190,25 @@ export default async function handler(
             "Failed to request pairing code. Please try clicking again in a few seconds.",
         })
       );
+    }
+  }
+
+  // 4b. Re-Link WhatsApp Session as Android Companion (enables full View-Once media decryption)
+  if (url === "/api/whatsapp/relink" && req.method === "POST") {
+    try {
+      await wa.resetAndRelinkSession();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          success: true,
+          pairedProfile: wa.pairedProfile,
+          message:
+            "Session reset cleanly for Android Companion pairing. Enter your phone number to generate an 8-digit pairing code or scan the fresh QR code.",
+        })
+      );
+    } catch (err: any) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: err.message || "Failed to reset WhatsApp session." }));
     }
   }
 
@@ -1114,9 +1135,14 @@ export default async function handler(
 
       <!-- Pairing & QR Card -->
       <div class="card p-6 space-y-5">
-        <div>
-          <h3 class="text-[15px] font-semibold text-gray-900">Connect WhatsApp Session</h3>
-          <p class="text-[12.5px] text-gray-500">Use an 8-Digit Pairing Code (recommended on mobile) or scan a QR Code.</p>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 class="text-[15px] font-semibold text-gray-900">Connect WhatsApp Session</h3>
+            <p class="text-[12.5px] text-gray-500">Pairs as an Android Companion for full View-Once capture. Use an 8-Digit Pairing Code or scan a QR Code.</p>
+          </div>
+          <button onclick="relinkAndroidCompanion()" class="pill px-3 py-1.5 text-[12px] font-semibold text-violetBrand-600 hover:bg-violetBrand-50 transition">
+            Re-Link as Android Companion
+          </button>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -1266,6 +1292,16 @@ export default async function handler(
             <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Refresh
           </button>
         </div>
+      </div>
+
+      <div id="viewonce-companion-banner" class="hidden card p-4 border-amber-200 bg-amber-50/70 flex flex-wrap items-center justify-between gap-3">
+        <div class="space-y-0.5 max-w-2xl">
+          <div class="text-[13px] font-semibold text-amber-900">WhatsApp Web-Chrome Session Detected — Re-Link for Full View-Once Capture</div>
+          <p class="text-[12px] text-amber-800">WhatsApp's server withholds View-Once media encryption keys from legacy Chrome Web linked devices. Click <strong>Re-Link as Android Companion</strong> to pair as an Android companion (your Dashboard data, PFPs, and settings stay 100% intact).</p>
+        </div>
+        <button onclick="relinkAndroidCompanion()" class="px-3.5 py-2 rounded-[9px] bg-violetBrand-600 hover:bg-violetBrand-700 text-white text-[12.5px] font-semibold shrink-0 transition">
+          Re-Link as Android Companion
+        </button>
       </div>
 
       <div id="viewonce-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"></div>
@@ -1772,6 +1808,10 @@ export default async function handler(
           document.getElementById('pairing-code-box').classList.remove('hidden');
         }
 
+        // Show View-Once Android Companion upgrade banner if session was paired as legacy Chrome Web or stubs were seen
+        const needsAndroidRelink = data.status === 'connected' && (data.pairedProfile === 'legacy-chrome' || data.pairedProfile === 'chrome' || (data.viewOnceStubCount || 0) > 0);
+        document.getElementById('viewonce-companion-banner')?.classList.toggle('hidden', !needsAndroidRelink);
+
         // Show bottom bar ONLY if WhatsApp is disconnected (never show fake demo notice)
         document.getElementById('floating-notice-bar')?.classList.toggle('hidden', data.status === 'connected');
 
@@ -1853,6 +1893,26 @@ export default async function handler(
 
         renderActiveContactRules();
       } catch (_) {}
+    }
+
+    async function relinkAndroidCompanion() {
+      if (!confirm('Reset the current WhatsApp companion link and re-pair in Android Companion mode for full View-Once media decryption? Your Dashboard data, saved PFPs, and settings will NOT be deleted.')) {
+        return;
+      }
+      showToast('Resetting WhatsApp session for Android Companion pairing...');
+      try {
+        const res = await fetch('/api/whatsapp/relink', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          showToast('Session reset! Enter your phone number or scan QR to pair.');
+          navigate('numbers');
+          setTimeout(fetchStatus, 1800);
+        } else {
+          showToast('Re-link failed: ' + (data.error || 'Unknown error'));
+        }
+      } catch (e) {
+        showToast('Network error resetting session.');
+      }
     }
 
     function onNumberChanged(num) {

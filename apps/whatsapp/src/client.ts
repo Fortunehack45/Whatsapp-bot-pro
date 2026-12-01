@@ -6,6 +6,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   Browsers,
+  BufferJSON,
   proto,
   WAMessage,
 } from "@whiskeysockets/baileys";
@@ -24,29 +25,149 @@ import { AntiDeleteHandler } from "./handlers/antiDeleteHandler.js";
 import { ViewOnceHandler } from "./handlers/viewOnceHandler.js";
 
 const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+const DATA_ROOT = isServerless
+  ? path.join(os.tmpdir(), "omni_bot_auth")
+  : path.resolve(process.cwd(), "auth");
+const RETRY_STORE_FILE = path.join(DATA_ROOT, "retry_message_store.json");
+const LID_PN_MAP_FILE = path.join(DATA_ROOT, "lid_pn_map.json");
 
-// In-memory message store for Baileys Signal E2EE retry requests
-// WhatsApp mobile clients send retry requests to companion web clients.
-// Having getMessage and msgRetryCounterCache prevents "Waiting for this message. This may take a while."
+// Persistent + in-memory message store for Baileys Signal E2EE retry requests
+// Satisfying retry receipts across restarts eliminates "Waiting for this message. This may take a while."
 const rawMessageCache = new Map<string, proto.IMessage>();
 const retryCounterCache = new Map<string, number>();
 const botSentMessageIds = new Set<string>();
 const lidToPnMap = new Map<string, string>();
 
+let retryPersistTimer: NodeJS.Timeout | null = null;
+let lidMapPersistTimer: NodeJS.Timeout | null = null;
+let cachesLoaded = false;
+
+function loadPersistentCaches() {
+  if (cachesLoaded) return;
+  cachesLoaded = true;
+  try {
+    if (fs.existsSync(RETRY_STORE_FILE)) {
+      const raw = fs.readFileSync(RETRY_STORE_FILE, "utf8");
+      const parsed = JSON.parse(raw, BufferJSON.reviver) as Record<string, proto.IMessage>;
+      if (parsed && typeof parsed === "object") {
+        for (const [id, message] of Object.entries(parsed)) {
+          if (id && message) rawMessageCache.set(id, message);
+        }
+      }
+    }
+  } catch (_) {}
+  try {
+    if (fs.existsSync(LID_PN_MAP_FILE)) {
+      const raw = fs.readFileSync(LID_PN_MAP_FILE, "utf8");
+      const parsed = JSON.parse(raw) as Record<string, string>;
+      if (parsed && typeof parsed === "object") {
+        for (const [lid, pn] of Object.entries(parsed)) {
+          if (lid.endsWith("@lid") && pn.endsWith("@s.whatsapp.net")) {
+            lidToPnMap.set(lid, pn);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+function scheduleRetryStorePersist() {
+  if (retryPersistTimer) return;
+  retryPersistTimer = setTimeout(() => {
+    retryPersistTimer = null;
+    try {
+      if (!fs.existsSync(DATA_ROOT)) fs.mkdirSync(DATA_ROOT, { recursive: true });
+      const entries = Array.from(rawMessageCache.entries()).slice(-500);
+      const obj: Record<string, proto.IMessage> = {};
+      for (const [k, v] of entries) obj[k] = v;
+      fs.writeFileSync(RETRY_STORE_FILE, JSON.stringify(obj, BufferJSON.replacer));
+    } catch (_) {}
+  }, 1500);
+}
+
+function scheduleLidMapPersist() {
+  if (lidMapPersistTimer) return;
+  lidMapPersistTimer = setTimeout(() => {
+    lidMapPersistTimer = null;
+    try {
+      if (!fs.existsSync(DATA_ROOT)) fs.mkdirSync(DATA_ROOT, { recursive: true });
+      const obj: Record<string, string> = {};
+      for (const [k, v] of lidToPnMap.entries()) obj[k] = v;
+      fs.writeFileSync(LID_PN_MAP_FILE, JSON.stringify(obj, null, 2));
+    } catch (_) {}
+  }, 1500);
+}
+
+/**
+ * Safely trim bloated Signal session files (> 10 closed sessions) while preserving
+ * the active open session (closed === -1) and the 3 most recent closed sessions.
+ * Prevents cascading Bad MAC / Closed Session loops without forcing a logout.
+ */
+export function sanitizeBloatedSignalSessions(authDir: string): number {
+  let trimmedFiles = 0;
+  try {
+    if (!fs.existsSync(authDir)) return 0;
+    const files = fs.readdirSync(authDir);
+    for (const file of files) {
+      if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
+      const fullPath = path.join(authDir, file);
+      try {
+        const raw = fs.readFileSync(fullPath, "utf8");
+        const data = JSON.parse(raw);
+        const sessions = data?._sessions;
+        if (!sessions || typeof sessions !== "object") continue;
+
+        const entries = Object.entries(sessions) as Array<[string, any]>;
+        const closedEntries = entries.filter(([, s]) => s?.indexInfo?.closed !== -1);
+        if (closedEntries.length <= 6) continue;
+
+        const openEntries = entries.filter(([, s]) => s?.indexInfo?.closed === -1);
+        closedEntries.sort((a, b) => (b[1]?.indexInfo?.used || 0) - (a[1]?.indexInfo?.used || 0));
+        const keptClosed = closedEntries.slice(0, 3);
+
+        const nextSessions: Record<string, any> = {};
+        for (const [k, v] of [...openEntries, ...keptClosed]) {
+          nextSessions[k] = v;
+        }
+        const nextData = { ...data, _sessions: nextSessions };
+        fs.writeFileSync(fullPath, JSON.stringify(nextData));
+        trimmedFiles += 1;
+        console.log(
+          `[Signal] 🧹 Trimmed bloated session ${file}: ${entries.length} -> ${Object.keys(nextSessions).length} chains`
+        );
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return trimmedFiles;
+}
+
+export function getOwnerSelfJid(sock?: WASocket | null): string {
+  const ownerPhone = sock?.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
+  if (ownerPhone) return `${ownerPhone}@s.whatsapp.net`;
+  const ownerLid = sock?.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
+  return ownerLid;
+}
+
 export function recordLidPnMapping(lid?: string | null, pn?: string | null) {
   if (!lid || !pn) return;
+  loadPersistentCaches();
   const cleanLid = lid.split(":")[0];
   const cleanPn = pn.split(":")[0];
   if (cleanLid.endsWith("@lid") && cleanPn.endsWith("@s.whatsapp.net")) {
-    lidToPnMap.set(cleanLid, cleanPn);
+    if (lidToPnMap.get(cleanLid) !== cleanPn) {
+      lidToPnMap.set(cleanLid, cleanPn);
+      scheduleLidMapPersist();
+    }
   }
 }
 
 export function resolvePreferredJid(jid: string, key?: any, ownerPhoneJid?: string, ownerLid?: string): string {
   if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast") return jid;
+  loadPersistentCaches();
   const clean = jid.split(":")[0];
 
-  // If this is the owner's own LID ("Message yourself"), always map to owner's @s.whatsapp.net
+  // Route owner's own LID ("Message yourself") to owner's @s.whatsapp.net
+  // (avoids Baileys v6 messages-send.js user !== meUser parallel double-encryption bug on ownerLid)
   if (ownerLid && clean === ownerLid.split(":")[0] && ownerPhoneJid) {
     return ownerPhoneJid;
   }
@@ -101,14 +222,17 @@ export const msgRetryCounterCache = {
 
 export function cacheMessageForRetry(id: string, message: proto.IMessage) {
   if (!id || !message) return;
+  loadPersistentCaches();
   rawMessageCache.set(id, message);
   if (rawMessageCache.size > 3000) {
     const oldestKey = rawMessageCache.keys().next().value;
     if (oldestKey) rawMessageCache.delete(oldestKey);
   }
+  scheduleRetryStorePersist();
 }
 
 export function getCachedRawMessage(id: string): proto.IMessage | undefined {
+  loadPersistentCaches();
   return rawMessageCache.get(id);
 }
 
@@ -137,12 +261,21 @@ function parseTimestampSeconds(rawTs: any): number {
   return 0;
 }
 
+function getConfiguredBrowser(): { profile: "android" | "chrome"; tuple: [string, string, string] } {
+  const mode = (process.env.WA_BROWSER_PROFILE || "android").toLowerCase();
+  if (mode === "chrome" || mode === "web") {
+    return { profile: "chrome", tuple: Browsers.ubuntu("Chrome") };
+  }
+  // Android Companion profile (proto.DeviceProps.PlatformType.ANDROID_PHONE = 16)
+  // Enables full View-Once media delivery from WhatsApp servers (Baileys PR #2201 / Issue #2930)
+  return { profile: "android", tuple: ["Android", "ANDROID_PHONE", "14.0"] };
+}
+
 export class WhatsAppClient {
   private static instance: WhatsAppClient | null = null;
   public sock: WASocket | null = null;
-  private authDir = isServerless
-    ? path.join(os.tmpdir(), "omni_bot_auth", "baileys_auth")
-    : path.resolve(process.cwd(), "auth/baileys_auth");
+  private authDir = path.join(DATA_ROOT, "baileys_auth");
+  private sendQueue: Promise<any> = Promise.resolve();
 
   public connectionStatus: "disconnected" | "connecting" | "connected" =
     "disconnected";
@@ -151,12 +284,81 @@ export class WhatsAppClient {
   public activeUser: { id?: string; lid?: string; name?: string } | null = null;
   public latestPairingCode: string | null = null;
   public latestSessionBase64: string | null = null;
+  public pairedProfile: "android" | "chrome" | "legacy-chrome" = "android";
+
+  public get viewOnceStubCount(): number {
+    return ViewOnceHandler.getStubCount();
+  }
 
   public static getInstance(): WhatsAppClient {
     if (!this.instance) {
       this.instance = new WhatsAppClient();
     }
     return this.instance;
+  }
+
+  private getProfileMarkerPath(): string {
+    return path.join(this.authDir, ".companion_profile");
+  }
+
+  private detectPairedProfile(configuredProfile: "android" | "chrome"): "android" | "chrome" | "legacy-chrome" {
+    const markerPath = this.getProfileMarkerPath();
+    const credsPath = path.join(this.authDir, "creds.json");
+    if (fs.existsSync(markerPath)) {
+      const saved = fs.readFileSync(markerPath, "utf8").trim();
+      if (saved === "android") return "android";
+      if (saved === "chrome") return "chrome";
+    }
+    // Existing creds created before our Android companion fix were paired as Chrome Web
+    if (fs.existsSync(credsPath)) {
+      return "legacy-chrome";
+    }
+    return configuredProfile;
+  }
+
+  /**
+   * Reset ONLY the WhatsApp companion auth state (preserving Firebase DB, saved View-Once,
+   * PFPs, deleted messages, and user accounts) and restart in Android Companion mode so
+   * WhatsApp delivers full View-Once media keys.
+   */
+  public async resetAndRelinkSession(): Promise<void> {
+    console.log("[WhatsApp] 🔄 Resetting WhatsApp companion session for fresh Android Companion pairing...");
+    if (this.sock) {
+      try {
+        await this.sock.logout().catch(() => {});
+      } catch (_) {}
+      try {
+        this.sock.ev.removeAllListeners("connection.update");
+        this.sock.ev.removeAllListeners("creds.update");
+        this.sock.ev.removeAllListeners("messages.upsert");
+        this.sock.ev.removeAllListeners("messages.reaction");
+        this.sock.ev.removeAllListeners("messages.update");
+        this.sock.ev.removeAllListeners("messaging-history.set");
+        this.sock.ws?.close();
+      } catch (_) {}
+      this.sock = null;
+    }
+
+    this.connectionStatus = "disconnected";
+    this.activeUser = null;
+    this.latestQr = null;
+    this.latestQrDataUrl = null;
+    this.latestPairingCode = null;
+    this.latestSessionBase64 = null;
+
+    try {
+      if (fs.existsSync(this.authDir)) {
+        fs.rmSync(this.authDir, { recursive: true, force: true });
+      }
+      fs.mkdirSync(this.authDir, { recursive: true });
+      const { profile } = getConfiguredBrowser();
+      fs.writeFileSync(this.getProfileMarkerPath(), profile);
+      this.pairedProfile = profile;
+    } catch (err: any) {
+      console.warn("[WhatsApp] Auth dir reset warning:", err?.message);
+    }
+
+    await this.start();
   }
 
   /**
@@ -182,19 +384,24 @@ export class WhatsAppClient {
     }
 
     try {
+      const { profile } = getConfiguredBrowser();
+      try {
+        fs.writeFileSync(this.getProfileMarkerPath(), profile);
+        this.pairedProfile = profile;
+      } catch (_) {}
+
       const rawCode = await this.sock.requestPairingCode(cleanNumber);
       const formatted = rawCode?.match(/.{1,4}/g)?.join("-") || rawCode;
       this.latestPairingCode = formatted;
 
       console.log("\n=======================================================");
-      console.log(`📱 WhatsApp Pairing Code for +${cleanNumber}: ${formatted}`);
+      console.log(`📱 WhatsApp Pairing Code (${profile.toUpperCase()} Companion) for +${cleanNumber}: ${formatted}`);
       console.log("Enter this code in WhatsApp > Linked Devices > Link with phone number");
       console.log("=======================================================\n");
 
       return formatted;
     } catch (err: any) {
       console.error(`[WhatsApp] Pairing Code Error for +${cleanNumber}:`, err.message);
-      // If connection closed during request, restart socket for fresh attempt
       if (err.message?.includes("Connection Closed")) {
         await this.start();
         throw new Error(
@@ -208,6 +415,7 @@ export class WhatsAppClient {
   public async start() {
     try {
       WhatsAppClient.instance = this;
+      loadPersistentCaches();
 
       // Clean up previous socket and listeners to avoid multi-socket connection leaks
       if (this.sock) {
@@ -240,6 +448,12 @@ export class WhatsAppClient {
         }
       }
 
+      // Auto-heal bloated Signal session files (prevents Bad MAC / Closing Session storms)
+      sanitizeBloatedSignalSessions(this.authDir);
+
+      const browserConfig = getConfiguredBrowser();
+      this.pairedProfile = this.detectPairedProfile(browserConfig.profile);
+
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
 
       // Cache existing session base64 if creds exist
@@ -260,9 +474,7 @@ export class WhatsAppClient {
         try {
           const fetched = await fetchLatestBaileysVersion();
           version = fetched.version;
-        } catch (_) {
-          // Fallback default version if offline check fails
-        }
+        } catch (_) {}
       }
 
       const logger = pino({ level: "silent" });
@@ -274,10 +486,10 @@ export class WhatsAppClient {
         printQRInTerminal: false,
         auth: {
           creds: state.creds,
-          // Crucial: Cacheable Signal key store prevents concurrent ratchet corruption ("Bad MAC" / "Waiting for this message")
+          // Cacheable Signal key store prevents concurrent ratchet corruption ("Bad MAC" / "Waiting for this message")
           keys: makeCacheableSignalKeyStore(state.keys, logger),
         },
-        browser: Browsers.ubuntu("Chrome"),
+        browser: browserConfig.tuple,
         syncFullHistory: false,
         markOnlineOnConnect: false,
         emitOwnEvents: true,
@@ -288,7 +500,7 @@ export class WhatsAppClient {
         maxMsgRetryCount: 5,
         retryRequestDelayMs: 250,
         msgRetryCounterCache,
-        // Crucial: getMessage satisfies WhatsApp retry receipts, eliminating "Waiting for this message"
+        // Persistent getMessage satisfies WhatsApp retry receipts across restarts, eliminating "Waiting for this message"
         getMessage: async (key) => {
           if (key.id && rawMessageCache.has(key.id)) {
             return rawMessageCache.get(key.id);
@@ -301,17 +513,24 @@ export class WhatsAppClient {
         },
       });
 
-      // Automatically track & cache every outgoing message for echo-loop prevention and Signal retry receipts
+      // Serialize ALL outgoing sendMessage calls through a single FIFO queue so two messages
+      // never mutate the owner's primary-phone Signal ratchet concurrently (fixes Bad MAC!)
       const rawSendMessage = this.sock.sendMessage.bind(this.sock);
-      this.sock.sendMessage = (async (...args: Parameters<WASocket["sendMessage"]>) => {
-        const sent = await rawSendMessage(...args);
-        if (sent?.key?.id) {
-          trackBotSentMessage(sent.key.id);
-          if (sent.message) {
-            cacheMessageForRetry(sent.key.id, sent.message);
-          }
-        }
-        return sent;
+      this.sock.sendMessage = ((...args: Parameters<WASocket["sendMessage"]>) => {
+        const task = this.sendQueue
+          .catch(() => {})
+          .then(async () => {
+            const sent = await rawSendMessage(...args);
+            if (sent?.key?.id) {
+              trackBotSentMessage(sent.key.id);
+              if (sent.message) {
+                cacheMessageForRetry(sent.key.id, sent.message);
+              }
+            }
+            return sent;
+          });
+        this.sendQueue = task.catch(() => {});
+        return task;
       }) as WASocket["sendMessage"];
 
       // Handle credentials update
@@ -335,6 +554,10 @@ export class WhatsAppClient {
 
         if (qr) {
           this.latestQr = qr;
+          try {
+            fs.writeFileSync(this.getProfileMarkerPath(), browserConfig.profile);
+            this.pairedProfile = browserConfig.profile;
+          } catch (_) {}
           try {
             this.latestQrDataUrl = await QRCode.toDataURL(qr, {
               margin: 2,
@@ -397,9 +620,14 @@ export class WhatsAppClient {
 
           const userNumber = this.sock?.user?.id ? this.sock.user.id.split(":")[0] : "Bot";
           console.log(
-            `\n✅ [WhatsApp] Connected successfully as ${this.sock?.user?.name || "Bot"} (+${userNumber})`
+            `\n✅ [WhatsApp] Connected successfully as ${this.sock?.user?.name || "Bot"} (+${userNumber}) [Profile: ${this.pairedProfile}]`
           );
           console.log(`🤖 Bot Name: ${config.botName} | Prefix: ${config.botPrefix}\n`);
+          if (this.pairedProfile === "legacy-chrome") {
+            console.log(
+              `💡 [ViewOnce] Tip: This session was originally paired as Chrome Web. If WhatsApp withholds View-Once media, click "Re-Link as Android Companion" in your Dashboard.`
+            );
+          }
 
           // Register connected number in Firebase DB
           try {
@@ -459,7 +687,26 @@ export class WhatsAppClient {
       // Handle incoming messages & reactions
       this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
         for (const msg of messages) {
-          if (!msg.message || !msg.key.id) continue;
+          if (!msg.key?.id) continue;
+
+          // Inspect stubbed messages BEFORE skipping `!msg.message` so View-Once stubs & Ciphertext errors are visible!
+          if (!msg.message) {
+            const isNewsletter = msg.key.remoteJid?.endsWith("@newsletter");
+            if (!isNewsletter) {
+              if ((msg.key as any)?.isViewOnce) {
+                ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
+                // Best-effort PDO placeholder resend request to primary phone
+                try {
+                  await (this.sock as any)?.requestPlaceholderResend?.(msg.key);
+                } catch (_) {}
+              } else if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+                console.log(
+                  `[WA Stub] CIPHERTEXT id=${msg.key.id} jid=${msg.key.remoteJid} params=${(msg.messageStubParameters || []).join(",")}`
+                );
+              }
+            }
+            continue;
+          }
 
           // Record LID <-> PN mapping from incoming stanza metadata
           const kAny = msg.key as any;
@@ -469,11 +716,10 @@ export class WhatsAppClient {
             recordLidPnMapping(msg.key.remoteJid, kAny.senderPn);
           }
 
-          // Always cache in retry map to satisfy Signal retry receipts
+          // Always cache in persistent retry map to satisfy Signal retry receipts
           cacheMessageForRetry(msg.key.id, msg.message);
 
           // Always cache non-status DM messages in DmMessageStore BEFORE append/filter checks
-          // so View-Once ❤️ reactions and Anti-Delete recovery never miss a message
           if (msg.key.remoteJid && msg.key.remoteJid !== "status@broadcast" && !msg.key.remoteJid.endsWith("@g.us")) {
             if (!DmMessageStore.get(msg.key.id)) {
               DmMessageStore.set({
@@ -486,10 +732,19 @@ export class WhatsAppClient {
             }
           }
 
-          // Log non-text media keys cleanly so View-Once arrivals are always traceable
-          const msgKeys = Object.keys(msg.message).filter((k) => k !== "messageContextInfo");
-          if (msgKeys.some((k) => /viewonce|image|video|audio|ptv|ephemeral|deviceSent/i.test(k))) {
-            console.log(`[WA Upsert] id=${msg.key.id} type=${type} fromMe=${Boolean(msg.key.fromMe)} jid=${msg.key.remoteJid} keys=${msgKeys.join(",")}`);
+          // Log non-newsletter media keys cleanly so View-Once arrivals are always traceable
+          if (!msg.key.remoteJid?.endsWith("@newsletter")) {
+            const msgKeys = Object.keys(msg.message).filter((k) => k !== "messageContextInfo");
+            if (
+              (msg.key as any)?.isViewOnce ||
+              msgKeys.some((k) => /viewonce|image|video|audio|ptv|ephemeral|deviceSent/i.test(k))
+            ) {
+              console.log(
+                `[WA Upsert] id=${msg.key.id} type=${type} fromMe=${Boolean(msg.key.fromMe)} isVO=${Boolean(
+                  (msg.key as any)?.isViewOnce
+                )} jid=${msg.key.remoteJid} keys=${msgKeys.join(",")}`
+              );
+            }
           }
 
           // Intercept & pre-buffer any view-once media immediately upon arrival

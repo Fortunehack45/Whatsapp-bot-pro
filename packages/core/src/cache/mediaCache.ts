@@ -15,6 +15,32 @@ export interface CachedViewOnce {
 
 const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
 
+/**
+ * Buffer/Uint8Array-safe JSON replacer & reviver so cryptographic mediaKey / fileSha256
+ * survive disk persistence intact instead of turning into plain numeric-key objects.
+ */
+function bufferJsonReplacer(_key: string, value: any): any {
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    return { __omniBuf: true, data: Buffer.from(value).toString("base64") };
+  }
+  if (value && typeof value === "object" && value.type === "Buffer" && Array.isArray(value.data)) {
+    return { __omniBuf: true, data: Buffer.from(value.data).toString("base64") };
+  }
+  return value;
+}
+
+function bufferJsonReviver(_key: string, value: any): any {
+  if (value && typeof value === "object") {
+    if (value.__omniBuf === true && typeof value.data === "string") {
+      return Buffer.from(value.data, "base64");
+    }
+    if (value.type === "Buffer" && Array.isArray(value.data)) {
+      return Buffer.from(value.data);
+    }
+  }
+  return value;
+}
+
 export class MediaCache {
   private static viewOnceStore = new Map<string, CachedViewOnce>();
   private static readonly MAX_ENTRIES = 500;
@@ -31,16 +57,14 @@ export class MediaCache {
       if (!fs.existsSync(this.CACHE_DIR)) {
         fs.mkdirSync(this.CACHE_DIR, { recursive: true });
       } else {
-        // Load persisted view-once metadata into store on startup
         const files = fs.readdirSync(this.CACHE_DIR);
         const now = Date.now();
         for (const file of files) {
           if (file.endsWith(".json")) {
             try {
               const content = fs.readFileSync(path.join(this.CACHE_DIR, file), "utf8");
-              const meta = JSON.parse(content) as CachedViewOnce;
+              const meta = JSON.parse(content, bufferJsonReviver) as CachedViewOnce;
               if (now - meta.timestamp < this.TTL_MS) {
-                // If binary buffer exists on disk, load it
                 const binPath = path.join(this.CACHE_DIR, `${meta.id}.bin`);
                 if (fs.existsSync(binPath)) {
                   meta.mediaBuffer = fs.readFileSync(binPath);
@@ -59,35 +83,41 @@ export class MediaCache {
   }
 
   /**
-   * Save a View-Once message metadata and optional buffer to cache and disk
+   * Save a View-Once message metadata and optional buffer to cache and disk.
+   * Never downgrades an existing entry that already holds a decrypted mediaBuffer.
    */
   public static setViewOnce(entry: CachedViewOnce) {
     this.init();
     this.cleanExpired();
 
-    if (this.viewOnceStore.size >= this.MAX_ENTRIES) {
+    const existing = this.viewOnceStore.get(entry.id);
+    const mergedEntry: CachedViewOnce = existing?.mediaBuffer && !entry.mediaBuffer
+      ? { ...entry, mediaBuffer: existing.mediaBuffer }
+      : { ...entry };
+
+    if (this.viewOnceStore.size >= this.MAX_ENTRIES && !existing) {
       const firstKey = this.viewOnceStore.keys().next().value;
       if (firstKey) {
         this.viewOnceStore.delete(firstKey);
       }
     }
 
-    // Persist metadata (without memory buffer) to disk
+    // Persist metadata (without memory buffer) to disk using Buffer-safe JSON
     try {
-      const metaPath = path.join(this.CACHE_DIR, `${entry.id}.json`);
-      const { mediaBuffer, ...meta } = entry;
-      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+      const metaPath = path.join(this.CACHE_DIR, `${mergedEntry.id}.json`);
+      const { mediaBuffer, ...meta } = mergedEntry;
+      fs.writeFileSync(metaPath, JSON.stringify(meta, bufferJsonReplacer, 2));
     } catch (_) {}
 
     // Persist media buffer to disk if present
-    if (entry.mediaBuffer && entry.mediaBuffer.length > 0) {
+    if (mergedEntry.mediaBuffer && mergedEntry.mediaBuffer.length > 0) {
       try {
-        const filePath = path.join(this.CACHE_DIR, `${entry.id}.bin`);
-        fs.writeFileSync(filePath, entry.mediaBuffer);
+        const filePath = path.join(this.CACHE_DIR, `${mergedEntry.id}.bin`);
+        fs.writeFileSync(filePath, mergedEntry.mediaBuffer);
       } catch (_) {}
     }
 
-    this.viewOnceStore.set(entry.id, entry);
+    this.viewOnceStore.set(mergedEntry.id, mergedEntry);
   }
 
   /**
@@ -97,7 +127,7 @@ export class MediaCache {
     this.init();
     const entry = this.viewOnceStore.get(id);
     if (entry) {
-      entry.mediaBuffer = buf;
+      this.viewOnceStore.set(id, { ...entry, mediaBuffer: buf });
     }
     try {
       const filePath = path.join(this.CACHE_DIR, `${id}.bin`);
@@ -119,7 +149,7 @@ export class MediaCache {
         const metaPath = path.join(this.CACHE_DIR, `${id}.json`);
         if (fs.existsSync(metaPath)) {
           const content = fs.readFileSync(metaPath, "utf8");
-          entry = JSON.parse(content) as CachedViewOnce;
+          entry = JSON.parse(content, bufferJsonReviver) as CachedViewOnce;
           this.viewOnceStore.set(id, entry);
         }
       } catch (_) {}
@@ -132,7 +162,8 @@ export class MediaCache {
       try {
         const filePath = path.join(this.CACHE_DIR, `${id}.bin`);
         if (fs.existsSync(filePath)) {
-          entry.mediaBuffer = fs.readFileSync(filePath);
+          entry = { ...entry, mediaBuffer: fs.readFileSync(filePath) };
+          this.viewOnceStore.set(id, entry);
         }
       } catch (_) {}
     }
@@ -146,6 +177,28 @@ export class MediaCache {
   public static hasViewOnce(id: string): boolean {
     this.init();
     return this.viewOnceStore.has(id) || fs.existsSync(path.join(this.CACHE_DIR, `${id}.json`));
+  }
+
+  /**
+   * Remove a specific entry (e.g. broken empty stub) from cache and disk
+   */
+  public static deleteViewOnce(id: string) {
+    this.init();
+    this.viewOnceStore.delete(id);
+    try {
+      const jsonPath = path.join(this.CACHE_DIR, `${id}.json`);
+      if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
+      const binPath = path.join(this.CACHE_DIR, `${id}.bin`);
+      if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
+    } catch (_) {}
+  }
+
+  /**
+   * Reset in-memory map (useful for tests to verify disk reload)
+   */
+  public static clearMemoryForTest() {
+    this.viewOnceStore.clear();
+    this.initialized = false;
   }
 
   /**
