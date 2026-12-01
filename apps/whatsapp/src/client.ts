@@ -3,7 +3,10 @@ import makeWASocket, {
   useMultiFileAuthState,
   WASocket,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
+  proto,
+  WAMessage,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
@@ -11,7 +14,7 @@ import qrcode from "qrcode-terminal";
 import QRCode from "qrcode";
 import path from "node:path";
 import fs from "node:fs";
-import { config, DmMessageStore } from "@bot/core";
+import { config, DmMessageStore, AntiSpamEngine, FirebaseBotService } from "@bot/core";
 import os from "node:os";
 import { MessageHandler } from "./handlers/messageHandler.js";
 import { ReactionHandler } from "./handlers/reactionHandler.js";
@@ -20,6 +23,51 @@ import { AntiDeleteHandler } from "./handlers/antiDeleteHandler.js";
 import { ViewOnceHandler } from "./handlers/viewOnceHandler.js";
 
 const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+
+// In-memory message store for Baileys Signal E2EE retry requests
+// WhatsApp mobile clients send retry requests to companion web clients.
+// Having getMessage and msgRetryCounterCache prevents "Waiting for this message. This may take a while."
+const rawMessageCache = new Map<string, proto.IMessage>();
+const retryCounterCache = new Map<string, number>();
+const botSentMessageIds = new Set<string>();
+
+export function trackBotSentMessage(id?: string | null) {
+  if (!id) return;
+  botSentMessageIds.add(id);
+  if (botSentMessageIds.size > 1000) {
+    const oldest = botSentMessageIds.values().next().value;
+    if (oldest) botSentMessageIds.delete(oldest);
+  }
+}
+
+export function isBotSentMessage(id?: string | null): boolean {
+  if (!id) return false;
+  return botSentMessageIds.has(id) || id.startsWith("BAE5");
+}
+
+export const msgRetryCounterCache = {
+  get<T>(key: string): T | undefined {
+    return retryCounterCache.get(key) as unknown as T | undefined;
+  },
+  set<T>(key: string, value: T): void {
+    retryCounterCache.set(key, Number(value));
+  },
+  del(key: string): void {
+    retryCounterCache.delete(key);
+  },
+  flushAll(): void {
+    retryCounterCache.clear();
+  },
+};
+
+export function cacheMessageForRetry(id: string, message: proto.IMessage) {
+  if (!id || !message) return;
+  rawMessageCache.set(id, message);
+  if (rawMessageCache.size > 3000) {
+    const oldestKey = rawMessageCache.keys().next().value;
+    if (oldestKey) rawMessageCache.delete(oldestKey);
+  }
+}
 
 export class WhatsAppClient {
   private static instance: WhatsAppClient | null = null;
@@ -32,7 +80,7 @@ export class WhatsAppClient {
     "disconnected";
   public latestQr: string | null = null;
   public latestQrDataUrl: string | null = null;
-  public activeUser: { id?: string; name?: string } | null = null;
+  public activeUser: { id?: string; lid?: string; name?: string } | null = null;
   public latestPairingCode: string | null = null;
   public latestSessionBase64: string | null = null;
 
@@ -93,6 +141,20 @@ export class WhatsAppClient {
     try {
       WhatsAppClient.instance = this;
 
+      // Clean up previous socket and listeners to avoid multi-socket connection leaks
+      if (this.sock) {
+        try {
+          this.sock.ev.removeAllListeners("connection.update");
+          this.sock.ev.removeAllListeners("creds.update");
+          this.sock.ev.removeAllListeners("messages.upsert");
+          this.sock.ev.removeAllListeners("messages.reaction");
+          this.sock.ev.removeAllListeners("messages.update");
+          this.sock.ev.removeAllListeners("messaging-history.set");
+          this.sock.ws?.close();
+        } catch (_) {}
+        this.sock = null;
+      }
+
       if (!fs.existsSync(this.authDir)) {
         fs.mkdirSync(this.authDir, { recursive: true });
       }
@@ -121,10 +183,18 @@ export class WhatsAppClient {
 
       let version: [number, number, number] | undefined;
       try {
-        const fetched = await fetchLatestBaileysVersion();
-        version = fetched.version;
-      } catch (_) {
-        // Fallback default version if offline check fails
+        const waWeb = await fetchLatestWaWebVersion({});
+        if (waWeb?.version) {
+          version = waWeb.version;
+        }
+      } catch (_) {}
+      if (!version) {
+        try {
+          const fetched = await fetchLatestBaileysVersion();
+          version = fetched.version;
+        } catch (_) {
+          // Fallback default version if offline check fails
+        }
       }
 
       const logger = pino({ level: "silent" });
@@ -141,7 +211,32 @@ export class WhatsAppClient {
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 30000,
+        msgRetryCounterCache,
+        // Crucial: getMessage satisfies WhatsApp retry receipts, eliminating "Waiting for this message"
+        getMessage: async (key) => {
+          if (key.id && rawMessageCache.has(key.id)) {
+            return rawMessageCache.get(key.id);
+          }
+          const dm = key.id ? DmMessageStore.get(key.id) : undefined;
+          if (dm?.rawMessage?.message) {
+            return dm.rawMessage.message;
+          }
+          return undefined;
+        },
       });
+
+      // Automatically track & cache every outgoing message for echo-loop prevention and Signal retry receipts
+      const rawSendMessage = this.sock.sendMessage.bind(this.sock);
+      this.sock.sendMessage = (async (...args: Parameters<WASocket["sendMessage"]>) => {
+        const sent = await rawSendMessage(...args);
+        if (sent?.key?.id) {
+          trackBotSentMessage(sent.key.id);
+          if (sent.message) {
+            cacheMessageForRetry(sent.key.id, sent.message);
+          }
+        }
+        return sent;
+      }) as WASocket["sendMessage"];
 
       // Handle credentials update
       this.sock.ev.on("creds.update", saveCreds);
@@ -215,70 +310,117 @@ export class WhatsAppClient {
             `\n✅ [WhatsApp] Connected successfully as ${this.sock?.user?.name || "Bot"} (+${userNumber})`
           );
           console.log(`🤖 Bot Name: ${config.botName} | Prefix: ${config.botPrefix}\n`);
+
+          // Register connected number in Firebase DB
+          try {
+            if (userNumber && userNumber !== "Bot") {
+              await FirebaseBotService.linkWhatsAppNumber("admin_default", userNumber, {
+                pushName: this.sock?.user?.name || "Primary Line",
+                label: `Primary (+${userNumber})`,
+                status: "connected",
+                sessionBase64: this.latestSessionBase64 || undefined,
+              });
+            }
+          } catch (_) {}
         }
       });
 
-    // Process chat history sync to capture recent view-once and DM messages
-    this.sock.ev.on("messaging-history.set", async ({ messages }) => {
-      console.log(`[WhatsApp] Processing history sync (${messages.length} messages)...`);
-      for (const msg of messages) {
-        if (!msg.message) continue;
-        ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
+      // Process chat history sync to capture recent view-once and DM messages
+      this.sock.ev.on("messaging-history.set", async ({ messages }) => {
+        console.log(`[WhatsApp] Processing history sync (${messages.length} messages)...`);
+        for (const msg of messages) {
+          if (!msg.message || !msg.key.id) continue;
+          cacheMessageForRetry(msg.key.id, msg.message);
+          ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
 
-        if (msg.key.remoteJid && !msg.key.remoteJid.endsWith("@g.us") && msg.key.id) {
-          DmMessageStore.set({
-            id: msg.key.id,
-            senderJid: msg.key.participant || msg.key.remoteJid,
-            chatJid: msg.key.remoteJid,
-            timestamp:
-              typeof msg.messageTimestamp === "number"
-                ? msg.messageTimestamp * 1000
-                : Date.now(),
-            rawMessage: msg,
-          });
+          if (msg.key.remoteJid && !msg.key.remoteJid.endsWith("@g.us")) {
+            DmMessageStore.set({
+              id: msg.key.id,
+              senderJid: msg.key.participant || msg.key.remoteJid,
+              chatJid: msg.key.remoteJid,
+              timestamp:
+                typeof msg.messageTimestamp === "number"
+                  ? msg.messageTimestamp * 1000
+                  : Date.now(),
+              rawMessage: msg,
+            });
+          }
         }
-      }
-    });
+      });
 
-    // Handle incoming messages & reactions
-    this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
-      for (const msg of messages) {
-        if (!msg.message) continue;
-
-        // Intercept & pre-buffer any view-once media immediately upon arrival
-        ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
-
-        // Status broadcasts
-        if (msg.key.remoteJid === "status@broadcast") {
-          await StatusHandler.handleStatusBroadcast(this.sock!, msg);
-          continue;
+      // Dedicated listener for WhatsApp emoji reactions (e.g. ❤️ on View-Once)
+      this.sock.ev.on("messages.reaction", async (reactions) => {
+        for (const r of reactions) {
+          try {
+            if (r.key && r.reaction) {
+              await ReactionHandler.handleDirectReaction(this.sock!, r.key, r.reaction);
+            }
+          } catch (err: any) {
+            console.warn("[Reaction Error]:", err?.message || err);
+          }
         }
+      });
 
-        // Reaction messages
-        if (msg.message?.reactionMessage) {
-          await ReactionHandler.handleReaction(this.sock!, msg);
-          continue;
+      // Handle incoming messages & reactions
+      this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
+        for (const msg of messages) {
+          if (!msg.message || !msg.key.id) continue;
+
+          // Always cache in retry map to satisfy Signal retry receipts
+          cacheMessageForRetry(msg.key.id, msg.message);
+
+          // Intercept & pre-buffer any view-once media immediately upon arrival
+          ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
+
+          // Status broadcasts
+          if (msg.key.remoteJid === "status@broadcast") {
+            await StatusHandler.handleStatusBroadcast(this.sock!, msg);
+            continue;
+          }
+
+          // Reaction messages inside upsert
+          if (msg.message?.reactionMessage) {
+            await ReactionHandler.handleReaction(this.sock!, msg);
+            continue;
+          }
+
+          // Revoke / Delete message protocol
+          if (msg.message?.protocolMessage) {
+            await AntiDeleteHandler.handleRevoke(this.sock!, msg);
+            continue;
+          }
+
+          // Anti-Spam: Ignore historical sync / append bursts to prevent reconnect spam
+          if (type === "append") {
+            continue;
+          }
+
+          // Drop messages older than 2 minutes (offline queue backlog catch-up)
+          // Note: AntiSpamEngine.shouldProcessMessage expects Unix timestamp in SECONDS
+          const rawTs = msg.messageTimestamp;
+          const msgTimestampSeconds =
+            typeof rawTs === "number"
+              ? rawTs
+              : rawTs && typeof (rawTs as any).toNumber === "function"
+                ? (rawTs as any).toNumber()
+                : Math.floor(Date.now() / 1000);
+          if (!AntiSpamEngine.shouldProcessMessage(msg.key.id, msgTimestampSeconds)) {
+            continue;
+          }
+
+          // Standard commands, DM caching & view once caching
+          await MessageHandler.handleMessage(this.sock!, msg);
         }
+      });
 
-        // Revoke / Delete message protocol
-        if (msg.message?.protocolMessage) {
-          await AntiDeleteHandler.handleRevoke(this.sock!, msg);
-          continue;
+      // Also listen to messages.update for revokes that arrive as status updates
+      this.sock.ev.on("messages.update", async (updates) => {
+        for (const update of updates) {
+          if (update.update?.message?.protocolMessage) {
+            await AntiDeleteHandler.handleRevoke(this.sock!, update as any);
+          }
         }
-
-        // Standard commands, DM caching & view once caching
-        await MessageHandler.handleMessage(this.sock!, msg);
-      }
-    });
-
-    // Also listen to messages.update for revokes that arrive as status updates
-    this.sock.ev.on("messages.update", async (updates) => {
-      for (const update of updates) {
-        if (update.update?.message?.protocolMessage) {
-          await AntiDeleteHandler.handleRevoke(this.sock!, update as any);
-        }
-      }
-    });
+      });
     } catch (err: any) {
       console.warn("[WhatsApp] start() initialization warning:", err?.message || err);
       setTimeout(() => {

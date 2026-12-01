@@ -4,7 +4,11 @@ import {
   WAMessage,
   WASocket,
 } from "@whiskeysockets/baileys";
-import { config, DmMessageStore } from "@bot/core";
+import pino from "pino";
+import { config, DmMessageStore, FirebaseBotService } from "@bot/core";
+import { cacheMessageForRetry } from "../client.js";
+
+const silentLogger = pino({ level: "silent" });
 
 export class AntiDeleteHandler {
   /**
@@ -44,17 +48,13 @@ export class AntiDeleteHandler {
       return;
     }
 
-    // Determine recipient private chat (Owner JID or Bot self-DM)
-    let recipientJid = "";
-    if (config.waOwnerNumber) {
-      recipientJid = `${config.waOwnerNumber}@s.whatsapp.net`;
-    } else if (sock.user?.id) {
-      recipientJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
-    } else {
-      recipientJid = chatJid;
-    }
+    // Determine recipient private chat (Owner phone JID preferred to prevent "Waiting for this message")
+    const ownerPhone = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
+    const ownerLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
+    const ownerPhoneJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : "";
+    const recipientJid = ownerPhoneJid || ownerLid || chatJid;
 
-    const senderNumber = cached.senderJid.split("@")[0];
+    const senderNumber = cached.senderJid.split("@")[0].split(":")[0];
     const sentTime = new Date(cached.timestamp).toLocaleTimeString();
     const sentDate = new Date(cached.timestamp).toLocaleDateString();
 
@@ -67,63 +67,65 @@ export class AntiDeleteHandler {
       `━━━━━━━━━━━━━━━━━━━━\n`;
 
     try {
+      let mediaBase64: string | undefined;
+
       if (cached.mediaType) {
         // Recover and decrypt media
+        const ctx = sock.updateMediaMessage
+          ? {
+              logger: silentLogger as any,
+              reuploadRequest: (m: any) => sock.updateMediaMessage(m),
+            }
+          : undefined;
         const buffer = (await downloadMediaMessage(
           cached.rawMessage,
           "buffer",
-          {}
+          {},
+          ctx
         )) as Buffer;
+
+        mediaBase64 = buffer.toString("base64");
 
         const caption =
           bannerHeader +
           (cached.caption ? `📝 *Caption:* ${cached.caption}\n` : "") +
           `\n_Sent privately to you because the contact deleted this message._`;
 
+        let sentMsg: any;
         if (cached.mediaType === "image") {
-          await sock.sendMessage(recipientJid, {
+          sentMsg = await sock.sendMessage(recipientJid, {
             image: buffer,
             caption,
             mentions: [cached.senderJid],
           });
         } else if (cached.mediaType === "video") {
-          await sock.sendMessage(recipientJid, {
+          sentMsg = await sock.sendMessage(recipientJid, {
             video: buffer,
             caption,
             mentions: [cached.senderJid],
           });
         } else if (cached.mediaType === "audio") {
-          await sock.sendMessage(recipientJid, {
+          sentMsg = await sock.sendMessage(recipientJid, {
             audio: buffer,
             mimetype: "audio/mp4",
             ptt: true, // Voice note
           });
-          await sock.sendMessage(recipientJid, {
-            text:
-              bannerHeader +
-              `🎤 *Deleted Voice Note Recovered above*\n` +
-              `_Sent privately to you._`,
-            mentions: [cached.senderJid],
-          });
         } else if (cached.mediaType === "sticker") {
-          await sock.sendMessage(recipientJid, {
+          sentMsg = await sock.sendMessage(recipientJid, {
             sticker: buffer,
           });
-          await sock.sendMessage(recipientJid, {
-            text:
-              bannerHeader +
-              `🖼️ *Deleted Sticker Recovered above*\n` +
-              `_Sent privately to you._`,
-            mentions: [cached.senderJid],
-          });
         } else {
-          await sock.sendMessage(recipientJid, {
+          sentMsg = await sock.sendMessage(recipientJid, {
             document: buffer,
             mimetype: "application/octet-stream",
             fileName: "recovered_file",
             caption,
             mentions: [cached.senderJid],
           });
+        }
+
+        if (sentMsg?.key?.id && sentMsg?.message) {
+          cacheMessageForRetry(sentMsg.key.id, sentMsg.message);
         }
       } else {
         // Recover text message
@@ -132,14 +134,33 @@ export class AntiDeleteHandler {
           `\n💬 *Recovered Message:*\n"${cached.text || "[Empty Message]"}"\n\n` +
           `_Sent privately to you because the contact deleted this message._`;
 
-        await sock.sendMessage(recipientJid, {
+        const sentMsg = await sock.sendMessage(recipientJid, {
           text: messageText,
           mentions: [cached.senderJid],
+        });
+
+        if (sentMsg?.key?.id && sentMsg?.message) {
+          cacheMessageForRetry(sentMsg.key.id, sentMsg.message);
+        }
+      }
+
+      // Record in Firebase under this WhatsApp number
+      if (ownerPhone) {
+        await FirebaseBotService.recordDeletedMessage(ownerPhone, {
+          id: deletedId,
+          senderJid: cached.senderJid,
+          senderNumber,
+          chatJid,
+          timestamp: cached.timestamp,
+          text: cached.text,
+          mediaType: cached.mediaType,
+          mediaBase64,
+          caption: cached.caption,
         });
       }
 
       console.log(
-        `[AntiDelete] Successfully dispatched recovered DM message ${deletedId} to ${recipientJid}`
+        `[AntiDelete] Successfully recovered and delivered deleted message ${deletedId} to ${recipientJid}`
       );
     } catch (error: any) {
       console.error(

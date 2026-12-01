@@ -1,4 +1,4 @@
-import { WAMessage, WASocket } from "@whiskeysockets/baileys";
+import { proto, WAMessage, WASocket } from "@whiskeysockets/baileys";
 import { MediaCache, DmMessageStore, config } from "@bot/core";
 import { ViewOnceHandler } from "./viewOnceHandler.js";
 
@@ -6,21 +6,62 @@ const HEART_EMOJIS = ["❤️", "❤", "💖", "💕", "💗", "💓", "💘", "
 
 export class ReactionHandler {
   /**
-   * Handle incoming reaction messages
+   * Handle incoming reaction messages from messages.upsert
    */
   public static async handleReaction(sock: WASocket, msg: WAMessage) {
     const reaction = msg.message?.reactionMessage;
     if (!reaction || !reaction.key || !reaction.key.id) return;
 
-    const emoji = (reaction.text || "").trim();
-    const targetMsgId = reaction.key.id;
-    const isFromMe = msg.key.fromMe || false;
-    const reactorJid = msg.key.participant || msg.key.remoteJid || "";
+    await this.processReaction(
+      sock,
+      reaction.key,
+      (reaction.text || "").trim(),
+      msg.key.fromMe || false,
+      msg.key.participant || msg.key.remoteJid || ""
+    );
+  }
 
-    if (!emoji) return;
+  /**
+   * Handle direct reaction events from sock.ev.on("messages.reaction")
+   * NOTE: In Baileys, `key` is the TARGET message key (e.g. the View-Once sent by another person),
+   * while `reaction.key` is the REACTION's own key (where `reaction.key.fromMe` indicates who reacted!).
+   */
+  public static async handleDirectReaction(
+    sock: WASocket,
+    key: proto.IMessageKey,
+    reaction: proto.IReaction
+  ) {
+    if (!key?.id) return;
+
+    const emoji = (reaction.text || "").trim();
+    const isFromMe = reaction.key?.fromMe ?? false;
+    const reactorJid =
+      reaction.key?.participant ||
+      reaction.key?.remoteJid ||
+      (reaction as any).sender ||
+      key.participant ||
+      key.remoteJid ||
+      "";
+
+    await this.processReaction(sock, key, emoji, isFromMe, reactorJid);
+  }
+
+  /**
+   * Core reaction processor
+   */
+  private static async processReaction(
+    sock: WASocket,
+    key: proto.IMessageKey,
+    emoji: string,
+    isFromMe: boolean,
+    reactorJid: string
+  ) {
+    if (!emoji || !key.id) return;
+
+    const targetMsgId = key.id;
 
     console.log(
-      `[Reaction] Emoji '${emoji}' reacted to message ${targetMsgId} by ${reactorJid} (fromMe: ${isFromMe})`
+      `[Reaction] Emoji '${emoji}' on message ${targetMsgId} by ${reactorJid} (fromMe: ${isFromMe})`
     );
 
     // Check if reacted with a Heart/Love emoji
@@ -52,17 +93,19 @@ export class ReactionHandler {
       }
 
       if (cached) {
-        // Resolve the private chat of the user who reacted
-        const ownerJid = sock.user?.id
-          ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
-          : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
+        // Resolve private chat of the user who reacted
+        // If bot owner reacted: deliver to their personal "Message yourself" chat
+        // If another user reacted: deliver to their 1-on-1 private DM
+        const ownerPhone = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
+        const ownerLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
+        const ownerPhoneJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : "";
 
         const targetPrivateJid = isFromMe
-          ? ownerJid
+          ? (ownerPhoneJid || ownerLid)
           : (reactorJid.includes("@") ? reactorJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : reactorJid);
 
         console.log(
-          `[Reaction] Heart reaction on View-Once ${targetMsgId}. Delivering to private chat ${targetPrivateJid}...`
+          `[Reaction] ❤️ Heart reaction on View-Once ${targetMsgId}. Delivering secretly to private chat ${targetPrivateJid}...`
         );
 
         const success = await ViewOnceHandler.deliverViewOnceToPrivate(
@@ -74,20 +117,22 @@ export class ReactionHandler {
         if (success) {
           // Send acknowledgement reaction on the reacted message
           try {
-            await sock.sendMessage(msg.key.remoteJid!, {
-              react: {
-                text: "✨",
-                key: reaction.key,
-              },
-            });
+            if (key.remoteJid) {
+              await sock.sendMessage(key.remoteJid, {
+                react: {
+                  text: "✨",
+                  key,
+                },
+              });
+            }
           } catch (_) {}
 
           // If reacted in a group chat, notify the user discreetly to check their private DM
-          if (msg.key.remoteJid?.endsWith("@g.us")) {
+          if (key.remoteJid?.endsWith("@g.us")) {
             const userPhone = targetPrivateJid.split("@")[0];
             try {
-              await sock.sendMessage(msg.key.remoteJid, {
-                text: `🔒 @${userPhone} View-Once media sent to your private chat!`,
+              await sock.sendMessage(key.remoteJid, {
+                text: `🔒 @${userPhone} View-Once media decrypted & sent to your private chat!`,
                 mentions: [targetPrivateJid],
               });
             } catch (_) {}

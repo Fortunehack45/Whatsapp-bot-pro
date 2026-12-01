@@ -1,5 +1,5 @@
-import CryptoJS from "crypto-js";
 import axios from "axios";
+import { decryptDesEcbBase64 } from "../../utils/desEcb.js";
 
 export interface SongMetadata {
   id: string;
@@ -15,24 +15,16 @@ export interface SongMetadata {
 
 export class JioSaavnService {
   private static readonly BASE_URL = "https://www.jiosaavn.com/api.php";
-  private static readonly DES_KEY = CryptoJS.enc.Utf8.parse("38346591");
+  private static readonly DES_KEY = "38346591";
 
   /**
-   * Decrypts JioSaavn encrypted_media_url using pure JS DES-ECB (works across all Node/OpenSSL versions)
+   * Decrypts JioSaavn encrypted_media_url using pure TS DES-ECB (works across all Node/OpenSSL versions)
    */
   public static decryptUrl(encryptedUrl: string): string {
     if (!encryptedUrl || encryptedUrl.trim() === "") return "";
     try {
-      const decrypted = CryptoJS.DES.decrypt(
-        encryptedUrl,
-        this.DES_KEY,
-        {
-          mode: CryptoJS.mode.ECB,
-          padding: CryptoJS.pad.Pkcs7,
-        }
-      );
-      return decrypted.toString(CryptoJS.enc.Utf8).trim();
-    } catch (err) {
+      return decryptDesEcbBase64(encryptedUrl.trim(), this.DES_KEY).trim();
+    } catch (_) {
       return "";
     }
   }

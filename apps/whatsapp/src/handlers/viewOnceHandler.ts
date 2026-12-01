@@ -1,7 +1,60 @@
-import { downloadMediaMessage, WAMessage, WASocket } from "@whiskeysockets/baileys";
-import { MediaCache, CachedViewOnce, config } from "@bot/core";
+import {
+  downloadContentFromMessage,
+  downloadMediaMessage,
+  WAMessage,
+  WASocket,
+} from "@whiskeysockets/baileys";
+import pino from "pino";
+import { MediaCache, CachedViewOnce, config, FirebaseBotService } from "@bot/core";
+import { cacheMessageForRetry } from "../client.js";
+
+const silentLogger = pino({ level: "silent" });
+const inFlightViewOnce = new Set<string>();
 
 export class ViewOnceHandler {
+  /**
+   * Helper to download media buffer directly using stream or reuploadRequest fallback
+   */
+  private static async downloadBuffer(
+    rawMedia: any,
+    mediaType: "image" | "video",
+    fallbackMsg: any,
+    sock: WASocket
+  ): Promise<Buffer | null> {
+    // 1. Try direct stream download from media keys
+    try {
+      if (rawMedia && (rawMedia.mediaKey || rawMedia.directPath || rawMedia.url)) {
+        const stream = await downloadContentFromMessage(rawMedia, mediaType);
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) {
+          chunks.push(chunk);
+        }
+        const fullBuffer = Buffer.concat(chunks);
+        if (fullBuffer.length > 0) {
+          return fullBuffer;
+        }
+      }
+    } catch (e: any) {
+      console.warn(`[ViewOnce] Direct stream download attempt notice:`, e?.message || e);
+    }
+
+    // 2. Fallback to downloadMediaMessage with updateMediaMessage re-request
+    try {
+      const ctx = sock.updateMediaMessage
+        ? {
+            logger: silentLogger as any,
+            reuploadRequest: (m: any) => sock.updateMediaMessage(m),
+          }
+        : undefined;
+      const buf = await downloadMediaMessage(fallbackMsg, "buffer", {}, ctx);
+      return buf as Buffer;
+    } catch (e: any) {
+      console.warn(`[ViewOnce] downloadMediaMessage fallback notice:`, e?.message || e);
+    }
+
+    return null;
+  }
+
   /**
    * Deeply unwrap WhatsApp messages to find view-once content across all layers
    */
@@ -9,6 +62,7 @@ export class ViewOnceHandler {
     mediaType: "image" | "video";
     innerPayload: any; // { imageMessage: ... } or { videoMessage: ... }
     caption: string;
+    rawMedia: any;
   } | null {
     if (!msg.message) return null;
 
@@ -61,6 +115,7 @@ export class ViewOnceHandler {
         mediaType: "image",
         innerPayload: { imageMessage: m.imageMessage },
         caption: m.imageMessage.caption || "",
+        rawMedia: m.imageMessage,
       };
     }
 
@@ -69,6 +124,7 @@ export class ViewOnceHandler {
         mediaType: "video",
         innerPayload: { videoMessage: m.videoMessage },
         caption: m.videoMessage.caption || "",
+        rawMedia: m.videoMessage,
       };
     }
 
@@ -81,10 +137,17 @@ export class ViewOnceHandler {
   public static handleIncomingMessage(sock: WASocket, msg: WAMessage) {
     if (!msg.message || !msg.key.id) return;
 
+    // Deduplicate so the same View-Once is never double-processed or double-delivered
+    if (inFlightViewOnce.has(msg.key.id) || MediaCache.getViewOnce(msg.key.id)?.mediaBuffer) {
+      return;
+    }
+
     const extracted = this.extractViewOnce(msg);
     if (!extracted) return;
 
-    const { mediaType, innerPayload, caption } = extracted;
+    inFlightViewOnce.add(msg.key.id);
+
+    const { mediaType, innerPayload, caption, rawMedia } = extracted;
     const senderJid = msg.key.participant || msg.key.remoteJid || "";
     const fromChatJid = msg.key.remoteJid || "";
 
@@ -111,19 +174,37 @@ export class ViewOnceHandler {
     MediaCache.setViewOnce(cachedEntry);
 
     // User's personal chat with themselves ("Message yourself")
-    const selfJid = sock.user?.id
-      ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
-      : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
+    // Prefer @s.whatsapp.net over @lid to prevent Signal session "Waiting for this message" delays
+    const ownerPhone = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
+    const selfLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
+    const selfPhoneJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : "";
+    const selfJid = selfPhoneJid || selfLid;
 
     // Pre-decrypt media immediately before tokens expire
-    downloadMediaMessage(normalizedMsg, "buffer", {})
+    this.downloadBuffer(rawMedia, mediaType, normalizedMsg, sock)
       .then(async (buf) => {
-        const buffer = buf as Buffer;
-        cachedEntry.mediaBuffer = buffer;
-        MediaCache.saveBuffer(msg.key.id!, buffer);
+        if (!buf) return;
+        cachedEntry.mediaBuffer = buf;
+        MediaCache.saveBuffer(msg.key.id!, buf);
         console.log(
-          `[ViewOnce] ✅ Successfully pre-cached ${mediaType} buffer for ${msg.key.id} (${buffer.length} bytes)`
+          `[ViewOnce] ✅ Successfully pre-cached ${mediaType} buffer for ${msg.key.id} (${buf.length} bytes)`
         );
+
+        // Backup to Firebase under the active WhatsApp number
+        try {
+          if (ownerPhone) {
+            await FirebaseBotService.recordDeletedMessage(ownerPhone, {
+              id: msg.key.id!,
+              senderJid,
+              senderNumber: senderJid.split("@")[0].split(":")[0],
+              chatJid: fromChatJid,
+              timestamp: Date.now(),
+              mediaType,
+              mediaBase64: buf.toString("base64"),
+              caption: caption || `View-Once ${mediaType}`,
+            });
+          }
+        } catch (_) {}
 
         // Auto-save: Deliver straight to user's personal "Message yourself" chat!
         if (config.waAutoSaveViewOnce && selfJid) {
@@ -132,6 +213,9 @@ export class ViewOnceHandler {
       })
       .catch((err) => {
         console.warn(`[ViewOnce] Pre-cache download warning for ${msg.key.id}:`, err.message);
+      })
+      .finally(() => {
+        inFlightViewOnce.delete(msg.key.id!);
       });
   }
 
@@ -144,13 +228,13 @@ export class ViewOnceHandler {
     recipientJid?: string
   ): Promise<boolean> {
     try {
-      const ownerJid = sock.user?.id
-        ? sock.user.id.split(":")[0] + "@s.whatsapp.net"
-        : (config.waOwnerNumber ? config.waOwnerNumber + "@s.whatsapp.net" : "");
+      const ownerPhone = sock.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
+      const selfLid = sock.user?.lid ? sock.user.lid.split(":")[0] + "@lid" : "";
+      const selfPhoneJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : "";
+      const defaultSelfJid = selfPhoneJid || selfLid;
 
-      // If a specific recipientJid was provided (the user requesting the save), use it!
-      // Otherwise default to the bot owner's personal chat
-      let targetJid = recipientJid || ownerJid;
+      // If a specific recipientJid was provided, use it!
+      let targetJid = recipientJid || defaultSelfJid;
       if (!targetJid) {
         console.error("[ViewOnce] No personal user JID resolved to deliver view-once!");
         return false;
@@ -164,13 +248,25 @@ export class ViewOnceHandler {
 
       let buffer = cached.mediaBuffer;
       if (!buffer) {
-        buffer = (await downloadMediaMessage(
+        const rawMedia =
+          cached.messagePayload?.message?.imageMessage ||
+          cached.messagePayload?.message?.videoMessage;
+        const downloaded = await this.downloadBuffer(
+          rawMedia,
+          cached.mediaType,
           cached.messagePayload,
-          "buffer",
-          {}
-        )) as Buffer;
-        cached.mediaBuffer = buffer;
-        MediaCache.saveBuffer(cached.id, buffer);
+          sock
+        );
+        if (downloaded) {
+          buffer = downloaded;
+          cached.mediaBuffer = buffer;
+          MediaCache.saveBuffer(cached.id, buffer);
+        }
+      }
+
+      if (!buffer) {
+        console.error(`[ViewOnce] Media buffer unavailable for ${cached.id}`);
+        return false;
       }
 
       const senderNumber = cached.senderJid.split("@")[0].split(":")[0];
@@ -181,18 +277,24 @@ export class ViewOnceHandler {
         (cached.caption ? `💬 *Caption:* ${cached.caption}\n` : "") +
         `\n_Delivered securely to your private chat._`;
 
+      let sentMsg: any;
       if (cached.mediaType === "image") {
-        await sock.sendMessage(targetJid, {
+        sentMsg = await sock.sendMessage(targetJid, {
           image: buffer,
           caption: captionText,
           mentions: [cached.senderJid],
         });
       } else {
-        await sock.sendMessage(targetJid, {
+        sentMsg = await sock.sendMessage(targetJid, {
           video: buffer,
           caption: captionText,
           mentions: [cached.senderJid],
         });
+      }
+
+      // Cache sent message in Signal retry store to prevent "Waiting for this message"
+      if (sentMsg?.key?.id && sentMsg?.message) {
+        cacheMessageForRetry(sentMsg.key.id, sentMsg.message);
       }
 
       console.log(

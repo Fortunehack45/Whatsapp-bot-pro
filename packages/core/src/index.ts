@@ -10,3 +10,5 @@ export * from "./services/news/newsService.js";
 export * from "./cache/mediaCache.js";
 export * from "./cache/dmMessageStore.js";
 export * from "./utils/systemInfo.js";
+export * from "./utils/antiSpam.js";
+export * from "./services/database/firebaseService.js";
