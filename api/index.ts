@@ -314,7 +314,31 @@ export default async function handler(
     return res.end(JSON.stringify({ success: true, phoneNumber: phone, pfps }));
   }
 
-  // 13. Admin Stats API
+  // 13. Real-Time Analytics API (100% real recorded data, zero fake/sample values)
+  if (url === "/api/analytics" && req.method === "GET") {
+    const rangeParam = searchParams.get("range");
+    const range = rangeParam === "24h" || rangeParam === "7d" ? rangeParam : "30d";
+    const phoneNumber = searchParams.get("phoneNumber") || "";
+    const chatParam = searchParams.get("chatType");
+    const chatType =
+      chatParam === "group" || chatParam === "dm" || chatParam === "self" ? chatParam : "all";
+    const featureParam = searchParams.get("feature");
+    const feature =
+      featureParam === "media" || featureParam === "privacy" || featureParam === "ai" || featureParam === "other"
+        ? featureParam
+        : "all";
+
+    const analytics = FirebaseBotService.getAnalyticsSummary({
+      range,
+      phoneNumber,
+      chatType,
+      feature,
+    });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ success: true, analytics }));
+  }
+
+  // 14. Admin Stats API
   if (url === "/api/admin/stats" && req.method === "GET") {
     const adminStats = FirebaseBotService.getAdminStats();
     const users = FirebaseBotService.getAllUsers();
@@ -547,7 +571,7 @@ export default async function handler(
       <!-- Filter Bar (Matches Reference Pill Controls) -->
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
-          <select id="filter-range" onchange="refreshAnalyticsCharts()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
+          <select id="filter-range" onchange="loadRealAnalytics()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
             <option value="30d">Last 30 days</option>
             <option value="7d">Last 7 days</option>
             <option value="24h">Last 24 hours</option>
@@ -555,13 +579,13 @@ export default async function handler(
           <select id="filter-number" onchange="onNumberChanged(this.value)" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
             <option value="">All numbers</option>
           </select>
-          <select id="filter-chat-type" onchange="refreshAnalyticsCharts()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
+          <select id="filter-chat-type" onchange="loadRealAnalytics()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
             <option value="all">All chats</option>
-            <option value="groups">Group chats</option>
-            <option value="dms">1-on-1 DMs</option>
+            <option value="group">Group chats</option>
+            <option value="dm">1-on-1 DMs</option>
             <option value="self">Self chat</option>
           </select>
-          <select id="filter-feature" onchange="refreshAnalyticsCharts()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
+          <select id="filter-feature" onchange="loadRealAnalytics()" class="pill px-3 py-1.5 font-medium cursor-pointer focus:outline-none focus:border-violetBrand-500">
             <option value="all">All tools</option>
             <option value="media">Music &amp; Video</option>
             <option value="privacy">View-Once &amp; Anti-Delete</option>
@@ -618,7 +642,7 @@ export default async function handler(
         </div>
       </div>
 
-      <!-- ROW 2: Chat Sources & Media Formats (2-Column Donut Cards) -->
+      <!-- ROW 2: Chat Sources & Media Formats (2-Column Donut Cards — 100% Real Data) -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <!-- Module 3: Chat Sources Donut -->
         <div class="card p-5">
@@ -626,22 +650,25 @@ export default async function handler(
             <i data-lucide="messages-square" class="w-4 h-4 text-gray-500"></i>
             <h2 class="text-[14.5px] font-semibold text-gray-900">Chat sources</h2>
           </div>
-          <div class="flex flex-col sm:flex-row items-center justify-center gap-8 py-2">
+          <div id="chat-source-empty" class="py-10 text-center text-[13px] text-gray-400">
+            No chat activity recorded yet.
+          </div>
+          <div id="chat-source-content" class="hidden flex flex-col sm:flex-row items-center justify-center gap-8 py-2">
             <div class="w-36 h-36 relative shrink-0">
               <canvas id="chatSourceDonut"></canvas>
             </div>
             <div class="space-y-3 min-w-[180px]">
               <div class="flex items-center justify-between text-[13px]">
                 <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-600"></span>Group chats</span>
-                <span class="font-medium text-gray-500 tabular-nums">63%</span>
+                <span id="pct-group" class="font-medium text-gray-500 tabular-nums">0%</span>
               </div>
               <div class="flex items-center justify-between text-[13px]">
                 <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-200"></span>1-on-1 DMs</span>
-                <span class="font-medium text-gray-500 tabular-nums">25%</span>
+                <span id="pct-dm" class="font-medium text-gray-500 tabular-nums">0%</span>
               </div>
               <div class="flex items-center justify-between text-[13px]">
-                <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-400"></span>Self chat (Vault)</span>
-                <span class="font-medium text-gray-500 tabular-nums">12%</span>
+                <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-400"></span>Self chat</span>
+                <span id="pct-self" class="font-medium text-gray-500 tabular-nums">0%</span>
               </div>
             </div>
           </div>
@@ -653,22 +680,25 @@ export default async function handler(
             <i data-lucide="globe" class="w-4 h-4 text-gray-500"></i>
             <h2 class="text-[14.5px] font-semibold text-gray-900">Media &amp; feature mix</h2>
           </div>
-          <div class="flex flex-col sm:flex-row items-center justify-center gap-8 py-2">
+          <div id="media-mix-empty" class="py-10 text-center text-[13px] text-gray-400">
+            No media or feature usage recorded yet.
+          </div>
+          <div id="media-mix-content" class="hidden flex flex-col sm:flex-row items-center justify-center gap-8 py-2">
             <div class="w-36 h-36 relative shrink-0">
               <canvas id="mediaMixDonut"></canvas>
             </div>
             <div class="space-y-3 min-w-[180px]">
               <div class="flex items-center justify-between text-[13px]">
                 <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-600"></span>Music &amp; Video</span>
-                <span class="font-medium text-gray-500 tabular-nums">62%</span>
+                <span id="pct-media" class="font-medium text-gray-500 tabular-nums">0%</span>
               </div>
               <div class="flex items-center justify-between text-[13px]">
                 <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-400"></span>View-Once &amp; PFPs</span>
-                <span class="font-medium text-gray-500 tabular-nums">26%</span>
+                <span id="pct-privacy" class="font-medium text-gray-500 tabular-nums">0%</span>
               </div>
               <div class="flex items-center justify-between text-[13px]">
                 <span class="flex items-center gap-2 text-gray-700"><span class="w-2.5 h-2.5 rounded-sm bg-violetBrand-200"></span>AI &amp; News</span>
-                <span class="font-medium text-gray-500 tabular-nums">12%</span>
+                <span id="pct-ai" class="font-medium text-gray-500 tabular-nums">0%</span>
               </div>
             </div>
           </div>
@@ -694,7 +724,12 @@ export default async function handler(
                 <span class="flex items-center gap-1.5"><span class="w-2.5 h-1 rounded bg-sky-500"></span>Vault Recoveries</span>
               </div>
             </div>
-            <div class="h-56 w-full relative">
+            <div id="activity-line-empty" class="h-56 flex flex-col items-center justify-center rounded-xl bg-canvas border border-hairline text-center px-4">
+              <i data-lucide="bar-chart-2" class="w-7 h-7 text-gray-300 mb-2"></i>
+              <div class="text-[13px] font-medium text-gray-500">No bot activity recorded yet</div>
+              <div class="text-[12px] text-gray-400 mt-0.5">Send a command in WhatsApp (such as <code class="font-mono text-gray-600">.ping</code> or <code class="font-mono text-gray-600">.play</code>) to populate live graphs.</div>
+            </div>
+            <div id="activity-line-wrap" class="hidden h-56 w-full relative">
               <canvas id="activityLineChart"></canvas>
             </div>
           </div>
@@ -735,11 +770,11 @@ export default async function handler(
         </div>
       </div>
 
-      <!-- Floating Bottom Amber Bar (Matches Reference Screenrove Demo/Status Pill) -->
-      <div id="floating-notice-bar" class="fixed bottom-4 left-1/2 lg:left-[calc(50%+124px)] -translate-x-1/2 z-20 max-w-[92vw]">
+      <!-- Floating Bottom Notice Bar (Only shown when WhatsApp is NOT connected yet) -->
+      <div id="floating-notice-bar" class="hidden fixed bottom-4 left-1/2 lg:left-[calc(50%+124px)] -translate-x-1/2 z-20 max-w-[92vw]">
         <div class="bg-[#FDE047] border border-[#EAB308] text-gray-900 rounded-xl shadow-lg px-4 py-2.5 flex items-center gap-2.5 text-[12.5px] font-medium">
           <i data-lucide="alert-triangle" class="w-4 h-4 shrink-0 text-gray-900"></i>
-          <span id="floating-notice-text">Charts show sample baseline until commands run. Live metrics update in real time.</span>
+          <span id="floating-notice-text">WhatsApp is not connected yet. Link a number to start collecting real data.</span>
           <button onclick="navigate('numbers')" class="underline font-semibold hover:opacity-75 whitespace-nowrap">Go to Connected Numbers</button>
           <button onclick="document.getElementById('floating-notice-bar').classList.add('hidden')" class="ml-1 text-gray-700 hover:text-gray-900">
             <i data-lucide="x" class="w-3.5 h-3.5"></i>
@@ -1342,6 +1377,8 @@ export default async function handler(
       if (tab === 'breakdown') renderAnalyticsCommandRows();
     }
 
+    let latestAnalytics = null;
+
     function initCharts() {
       const violetPalette = ['#631BFF', '#D4C2FF', '#9B72FF'];
 
@@ -1349,7 +1386,7 @@ export default async function handler(
         type: 'doughnut',
         data: {
           labels: ['Group chats', '1-on-1 DMs', 'Self chat'],
-          datasets: [{ data: [63, 25, 12], backgroundColor: violetPalette, borderWidth: 0 }]
+          datasets: [{ data: [0, 0, 0], backgroundColor: violetPalette, borderWidth: 0 }]
         },
         options: { responsive: true, maintainAspectRatio: false, cutout: '66%', plugins: { legend: { display: false } } }
       });
@@ -1358,7 +1395,7 @@ export default async function handler(
         type: 'doughnut',
         data: {
           labels: ['Music & Video', 'View-Once & PFPs', 'AI & News'],
-          datasets: [{ data: [62, 26, 12], backgroundColor: ['#631BFF', '#9B72FF', '#D4C2FF'], borderWidth: 0 }]
+          datasets: [{ data: [0, 0, 0], backgroundColor: ['#631BFF', '#9B72FF', '#D4C2FF'], borderWidth: 0 }]
         },
         options: { responsive: true, maintainAspectRatio: false, cutout: '66%', plugins: { legend: { display: false } } }
       });
@@ -1366,11 +1403,11 @@ export default async function handler(
       charts.line = new Chart(document.getElementById('activityLineChart'), {
         type: 'line',
         data: {
-          labels: ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00', 'Now'],
+          labels: [],
           datasets: [
             {
               label: 'WhatsApp Commands',
-              data: [14, 9, 28, 52, 68, 84, 72],
+              data: [],
               borderColor: '#631BFF',
               backgroundColor: 'rgba(99, 27, 255, 0.08)',
               fill: true,
@@ -1380,7 +1417,7 @@ export default async function handler(
             },
             {
               label: 'Vault Recoveries',
-              data: [3, 2, 7, 14, 19, 24, 21],
+              data: [],
               borderColor: '#0EA5E9',
               backgroundColor: 'rgba(14, 165, 233, 0.05)',
               fill: true,
@@ -1396,61 +1433,102 @@ export default async function handler(
           plugins: { legend: { display: false } },
           scales: {
             x: { grid: { display: false }, ticks: { color: '#9CA3AF', font: { size: 11 } } },
-            y: { grid: { color: '#F1F3F6' }, ticks: { color: '#9CA3AF', font: { size: 11 } } }
+            y: { beginAtZero: true, grid: { color: '#F1F3F6' }, ticks: { color: '#9CA3AF', font: { size: 11 }, precision: 0 } }
           }
         }
       });
     }
 
-    function refreshAnalyticsCharts() {
-      const range = document.getElementById('filter-range')?.value || '30d';
-      const mult = range === '24h' ? 0.3 : range === '7d' ? 0.65 : 1;
-      const baseCmds = [14, 9, 28, 52, 68, 84, Math.max(12, (latestAdminStats?.totalCommandsExecuted || 0) + 18)];
-      const baseDel = [3, 2, 7, 14, 19, 24, Math.max(4, (latestAdminStats?.totalDeletedMessages || 0) + 5)];
-      if (charts.line) {
-        charts.line.data.datasets[0].data = baseCmds.map(v => Math.round(v * mult));
-        charts.line.data.datasets[1].data = baseDel.map(v => Math.round(v * mult));
-        charts.line.update();
-      }
+    async function loadRealAnalytics() {
+      try {
+        const range = document.getElementById('filter-range')?.value || '30d';
+        const phone = document.getElementById('filter-number')?.value || '';
+        const chatType = document.getElementById('filter-chat-type')?.value || 'all';
+        const feature = document.getElementById('filter-feature')?.value || 'all';
+        const qs = new URLSearchParams({ range, phoneNumber: phone, chatType, feature });
+        const res = await fetch('/api/analytics?' + qs.toString());
+        const data = await res.json();
+        if (!data.analytics) return;
+        latestAnalytics = data.analytics;
+        renderRealAnalytics(latestAnalytics);
+      } catch (_) {}
     }
 
-    function renderFunnel() {
-      const breakdown = latestAdminStats?.commandBreakdown || {};
-      const total = Math.max(1, latestAdminStats?.totalCommandsExecuted || 0);
-      const hasLive = (latestAdminStats?.totalCommandsExecuted || 0) > 0;
+    function renderRealAnalytics(a) {
+      // KPIs (100% real counts)
+      document.getElementById('kpi-commands').textContent = (a.totalCommands || 0).toLocaleString();
+      document.getElementById('kpi-lines').textContent = (a.linkedNumbersCount || 0).toLocaleString();
+      document.getElementById('kpi-deleted').textContent = (a.totalDeletedVaulted || 0).toLocaleString();
+      document.getElementById('kpi-pfps').textContent = (a.totalSavedPfps || 0).toLocaleString();
 
-      const musicCount = (breakdown.play || 0) + (breakdown.spotify || 0) + (breakdown.video || 0) + (breakdown.tiktok || 0) + (breakdown.ig || 0);
-      const privacyCount = (breakdown.save || 0) + (breakdown.savepfp || 0) + (breakdown.pfp || 0) + (latestAdminStats?.totalDeletedMessages || 0);
-      const aiCount = (breakdown.ai || 0) + (breakdown.gpt || 0) + (breakdown.news || 0) + (breakdown.movie || 0);
+      document.getElementById('badge-vault').textContent = a.totalDeletedVaulted || 0;
+      document.getElementById('badge-pfps').textContent = a.totalSavedPfps || 0;
 
-      const rows = hasLive
-        ? [
-            { label: 'All bot commands', pct: 100, count: total + ' runs' },
-            { label: 'Music & Video downloads', pct: Math.max(12, Math.round((musicCount / total) * 100)), count: musicCount + ' runs' },
-            { label: 'View-Once, Vault & PFPs', pct: Math.max(10, Math.round((privacyCount / total) * 100)), count: privacyCount + ' saves' },
-          ]
-        : [
-            { label: 'Music & Video (.play, .spotify, .video)', pct: 100, count: 'Ready' },
-            { label: 'View-Once & Anti-Delete Vault', pct: 68, count: 'Active' },
-            { label: 'HD Profile Pics & AI Assistant', pct: 45, count: 'Active' },
-          ];
-
-      document.getElementById('funnel-bars').innerHTML = rows.map(r => \`
-        <div>
-          <div class="flex items-center justify-between text-[12.5px] mb-1.5">
-            <span class="text-gray-700 font-medium">\${r.label}</span>
-            <span class="text-gray-500 font-medium tabular-nums">\${r.pct}% (\${r.count})</span>
+      // Funnel (real data only — clean empty state when no events)
+      const funnelEl = document.getElementById('funnel-bars');
+      if (!a.hasData) {
+        funnelEl.innerHTML = '<div class="py-8 text-center text-[13px] text-gray-400">No command activity recorded yet.</div>';
+      } else {
+        const total = Math.max(1, a.totalEvents);
+        const rows = [
+          { label: 'Music & Video downloads', count: a.mediaMix.media || 0, pct: a.mediaMix.mediaPct || 0 },
+          { label: 'View-Once, Vault & PFPs', count: a.mediaMix.privacy || 0, pct: a.mediaMix.privacyPct || 0 },
+          { label: 'AI Assistant & News', count: a.mediaMix.ai || 0, pct: a.mediaMix.aiPct || 0 },
+        ];
+        funnelEl.innerHTML = rows.map(r => \`
+          <div>
+            <div class="flex items-center justify-between text-[12.5px] mb-1.5">
+              <span class="text-gray-700 font-medium">\${r.label}</span>
+              <span class="text-gray-500 font-medium tabular-nums">\${r.pct}% (\${r.count})</span>
+            </div>
+            <div class="w-full h-2.5 bg-gray-100 rounded-full overflow-hidden">
+              <div class="h-full bg-violetBrand-600 rounded-full transition-all duration-300" style="width: \${r.pct}%"></div>
+            </div>
           </div>
-          <div class="w-full h-2.5 bg-gray-100 rounded-full overflow-hidden">
-            <div class="h-full bg-violetBrand-600 rounded-full transition-all duration-300" style="width: \${r.pct}%"></div>
-          </div>
-        </div>
-      \`).join('');
+        \`).join('');
+      }
+
+      // Chat sources donut (show real slices only if data exists)
+      const hasChatData = a.hasData && (a.chatSources.group + a.chatSources.dm + a.chatSources.self > 0);
+      document.getElementById('chat-source-empty').classList.toggle('hidden', hasChatData);
+      document.getElementById('chat-source-content').classList.toggle('hidden', !hasChatData);
+      if (hasChatData && charts.source) {
+        document.getElementById('pct-group').textContent = a.chatSources.groupPct + '%';
+        document.getElementById('pct-dm').textContent = a.chatSources.dmPct + '%';
+        document.getElementById('pct-self').textContent = a.chatSources.selfPct + '%';
+        charts.source.data.datasets[0].data = [a.chatSources.group, a.chatSources.dm, a.chatSources.self];
+        charts.source.update();
+      }
+
+      // Media mix donut (show real slices only if data exists)
+      const hasMixData = a.hasData && (a.mediaMix.media + a.mediaMix.privacy + a.mediaMix.ai > 0);
+      document.getElementById('media-mix-empty').classList.toggle('hidden', hasMixData);
+      document.getElementById('media-mix-content').classList.toggle('hidden', !hasMixData);
+      if (hasMixData && charts.mix) {
+        document.getElementById('pct-media').textContent = a.mediaMix.mediaPct + '%';
+        document.getElementById('pct-privacy').textContent = a.mediaMix.privacyPct + '%';
+        document.getElementById('pct-ai').textContent = a.mediaMix.aiPct + '%';
+        charts.mix.data.datasets[0].data = [a.mediaMix.media, a.mediaMix.privacy, a.mediaMix.ai];
+        charts.mix.update();
+      }
+
+      // Activity line chart (show real line only if data exists)
+      const hasTimelineData = a.hasData && (a.timeline.commands.some(v => v > 0) || a.timeline.vaults.some(v => v > 0));
+      document.getElementById('activity-line-empty').classList.toggle('hidden', hasTimelineData);
+      document.getElementById('activity-line-wrap').classList.toggle('hidden', !hasTimelineData);
+      if (hasTimelineData && charts.line) {
+        charts.line.data.labels = a.timeline.labels;
+        charts.line.data.datasets[0].data = a.timeline.commands;
+        charts.line.data.datasets[1].data = a.timeline.vaults;
+        charts.line.update();
+      }
+
+      renderAnalyticsCommandRows();
     }
 
     function renderAnalyticsCommandRows() {
       const q = (document.getElementById('analytics-search')?.value || '').toLowerCase();
-      const breakdown = latestAdminStats?.commandBreakdown || {};
+      const breakdown = latestAnalytics?.commandBreakdown || {};
       const tbody = document.getElementById('analytics-command-table');
       if (!tbody) return;
 
@@ -1463,7 +1541,7 @@ export default async function handler(
             <td class="py-2.5 font-mono font-medium text-gray-900">\${c.cmd}</td>
             <td class="py-2.5 text-gray-600">\${c.cat}</td>
             <td class="py-2.5 font-mono text-gray-800">\${count}</td>
-            <td class="py-2.5 text-right"><span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">Active</span></td>
+            <td class="py-2.5 text-right"><span class="text-[11px] font-semibold px-2 py-0.5 rounded-full \${count > 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-gray-100 text-gray-500'}">\${count > 0 ? 'Used' : 'No runs'}</span></td>
           </tr>
         \`;
       }).join('');
@@ -1521,8 +1599,12 @@ export default async function handler(
           document.getElementById('pairing-code-box').classList.remove('hidden');
         }
 
+        // Show bottom bar ONLY if WhatsApp is disconnected (never show fake demo notice)
+        document.getElementById('floating-notice-bar')?.classList.toggle('hidden', data.status === 'connected');
+
         await loadNumbers();
         await syncLiveStats();
+        await loadRealAnalytics();
       } catch (_) {}
     }
 
@@ -1533,29 +1615,13 @@ export default async function handler(
         if (!data.stats) return;
         latestAdminStats = data.stats;
 
-        document.getElementById('kpi-commands').textContent = (data.stats.totalCommandsExecuted || 0).toLocaleString();
-        document.getElementById('kpi-lines').textContent = (data.stats.totalNumbers || 0).toLocaleString();
-        document.getElementById('kpi-deleted').textContent = (data.stats.totalDeletedMessages || 0).toLocaleString();
-        document.getElementById('kpi-pfps').textContent = (data.stats.totalSavedPfps || 0).toLocaleString();
-
-        document.getElementById('badge-vault').textContent = data.stats.totalDeletedMessages || 0;
-        document.getElementById('badge-pfps').textContent = data.stats.totalSavedPfps || 0;
-
-        // Update floating notice text if live data exists
-        if (data.stats.totalCommandsExecuted > 0) {
-          document.getElementById('floating-notice-text').textContent = \`Live data active: \${data.stats.totalCommandsExecuted} commands executed across \${data.stats.totalNumbers} linked line(s).\`;
-        }
-
-        // Update setup progress bar
-        let done = 3; // Retry cache, Anti-spam, View-once always ready
+        // Update setup progress bar based on real completion
+        let done = 3;
         if (data.stats.totalNumbers > 0) done++;
         if (currentUser) done++;
         const pct = Math.min(100, Math.round((done / 5) * 100));
         document.getElementById('setup-progress-bar').style.width = pct + '%';
         document.getElementById('setup-progress-label').textContent = pct + '% completed';
-
-        renderFunnel();
-        refreshAnalyticsCharts();
       } catch (_) {}
     }
 
@@ -1627,6 +1693,7 @@ export default async function handler(
       localStorage.setItem('omni_active_number', currentNumber);
       document.getElementById('header-number-select').value = currentNumber;
       document.getElementById('filter-number').value = currentNumber;
+      loadRealAnalytics();
       loadDeletedMessages();
       loadSavedPfps();
       renderActiveContactRules();
@@ -2019,7 +2086,6 @@ export default async function handler(
       lucide.createIcons();
       updateUserUI();
       initCharts();
-      renderFunnel();
       renderCommandsLibrary();
       const startPage = (window.location.hash || '#analytics').replace('#', '');
       navigate(startPage, false);

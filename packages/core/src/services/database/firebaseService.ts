@@ -53,11 +53,24 @@ export interface SavedPfpRecord {
   caption?: string;
 }
 
+export type ChatSourceType = "group" | "dm" | "self";
+export type FeatureCategory = "media" | "privacy" | "ai" | "other";
+
+export interface AnalyticsEventRecord {
+  type: "command" | "deleted" | "viewonce" | "pfp";
+  phoneNumber: string;
+  chatType: ChatSourceType;
+  category: FeatureCategory;
+  command?: string;
+  timestamp: number;
+}
+
 interface BotDatabaseSchema {
   users: Record<string, UserRecord>;
   numbers: Record<string, LinkedNumberRecord>;
   deletedMessages: Record<string, DeletedMessageRecord[]>;
   savedPfps: Record<string, SavedPfpRecord[]>;
+  events: AnalyticsEventRecord[];
   stats: {
     commandsExecuted: number;
     commandBreakdown: Record<string, number>;
@@ -95,6 +108,7 @@ export class FirebaseBotService {
     numbers: {},
     deletedMessages: {},
     savedPfps: {},
+    events: [],
     stats: { commandsExecuted: 0, commandBreakdown: {}, lastReset: Date.now() },
   };
 
@@ -131,6 +145,7 @@ export class FirebaseBotService {
           numbers: parsed.numbers || {},
           deletedMessages: parsed.deletedMessages || {},
           savedPfps: parsed.savedPfps || {},
+          events: Array.isArray(parsed.events) ? parsed.events : [],
           stats: {
             commandsExecuted: parsed.stats?.commandsExecuted || 0,
             commandBreakdown: parsed.stats?.commandBreakdown || {},
@@ -175,6 +190,7 @@ export class FirebaseBotService {
           numbers: { ...this.db.numbers, ...(res.data.numbers || {}) },
           deletedMessages: { ...this.db.deletedMessages, ...(res.data.deletedMessages || {}) },
           savedPfps: { ...this.db.savedPfps, ...(res.data.savedPfps || {}) },
+          events: Array.isArray(res.data.events) ? res.data.events : this.db.events,
           stats: {
             commandsExecuted: Math.max(
               this.db.stats.commandsExecuted,
@@ -436,6 +452,14 @@ export class FirebaseBotService {
       if (this.db.deletedMessages[cleanNumber].length > 200) {
         this.db.deletedMessages[cleanNumber].pop();
       }
+      const isViewOnce = (record.caption || "").toLowerCase().includes("view-once");
+      this.recordEvent({
+        type: isViewOnce ? "viewonce" : "deleted",
+        phoneNumber: cleanNumber,
+        chatType: record.chatJid.endsWith("@g.us") ? "group" : "dm",
+        category: "privacy",
+        timestamp: record.deletedAt,
+      });
     }
 
     this.persist();
@@ -474,6 +498,15 @@ export class FirebaseBotService {
     if (this.db.savedPfps[cleanNumber].length > 100) {
       this.db.savedPfps[cleanNumber].pop();
     }
+
+    this.recordEvent({
+      type: "pfp",
+      phoneNumber: cleanNumber,
+      chatType: "dm",
+      category: "privacy",
+      command: "savepfp",
+      timestamp: record.timestamp || Date.now(),
+    });
 
     this.persist();
     return record;
@@ -573,17 +606,176 @@ export class FirebaseBotService {
     return false;
   }
 
+  private static classifyCommand(command?: string): FeatureCategory {
+    const cmd = (command || "").toLowerCase();
+    if (["play", "song", "music", "spotify", "video", "yt", "tiktok", "ig", "fb", "x", "movie", "apk"].includes(cmd)) {
+      return "media";
+    }
+    if (["save", "savepfp", "savepp", "pfp", "pp"].includes(cmd)) {
+      return "privacy";
+    }
+    if (["ai", "gpt", "bot", "news"].includes(cmd)) {
+      return "ai";
+    }
+    return "other";
+  }
+
+  public static recordEvent(event: AnalyticsEventRecord) {
+    this.init();
+    if (!Array.isArray(this.db.events)) this.db.events = [];
+    this.db.events.push(event);
+    if (this.db.events.length > 2000) {
+      this.db.events = this.db.events.slice(-2000);
+    }
+  }
+
   /**
-   * Increment command execution counter for analytics
+   * Increment command execution counter for real-time analytics
    */
-  public static incrementCommandCount(command?: string) {
+  public static incrementCommandCount(
+    command?: string,
+    chatType: ChatSourceType = "dm",
+    phoneNumber = ""
+  ) {
     this.init();
     this.db.stats.commandsExecuted++;
-    if (command) {
-      const cmd = command.toLowerCase();
+    const cmd = command ? command.toLowerCase() : undefined;
+    if (cmd) {
       this.db.stats.commandBreakdown[cmd] = (this.db.stats.commandBreakdown[cmd] || 0) + 1;
     }
+    this.recordEvent({
+      type: "command",
+      phoneNumber: phoneNumber.replace(/\D/g, ""),
+      chatType,
+      category: this.classifyCommand(cmd),
+      command: cmd,
+      timestamp: Date.now(),
+    });
     this.persist();
+  }
+
+  /**
+   * Compute 100% real analytics from recorded events (zero fake/demo data)
+   */
+  public static getAnalyticsSummary(filters?: {
+    range?: "24h" | "7d" | "30d";
+    phoneNumber?: string;
+    chatType?: "all" | ChatSourceType;
+    feature?: "all" | FeatureCategory;
+  }) {
+    this.init();
+    const range = filters?.range || "30d";
+    const phone = (filters?.phoneNumber || "").replace(/\D/g, "");
+    const chatFilter = filters?.chatType || "all";
+    const featureFilter = filters?.feature || "all";
+
+    const now = Date.now();
+    const windowMs =
+      range === "24h"
+        ? 24 * 60 * 60 * 1000
+        : range === "7d"
+          ? 7 * 24 * 60 * 60 * 1000
+          : 30 * 24 * 60 * 60 * 1000;
+    const cutoff = now - windowMs;
+
+    const events = (this.db.events || []).filter((e) => {
+      if (e.timestamp < cutoff) return false;
+      if (phone && e.phoneNumber && e.phoneNumber !== phone) return false;
+      if (chatFilter !== "all" && e.chatType !== chatFilter) return false;
+      if (featureFilter !== "all" && e.category !== featureFilter) return false;
+      return true;
+    });
+
+    const commandEvents = events.filter((e) => e.type === "command");
+    const vaultEvents = events.filter((e) => e.type === "deleted" || e.type === "viewonce");
+    const pfpEvents = events.filter((e) => e.type === "pfp");
+
+    // Chat source distribution (real counts only)
+    const chatCounts = { group: 0, dm: 0, self: 0 };
+    for (const e of events) {
+      if (e.chatType === "group") chatCounts.group++;
+      else if (e.chatType === "self") chatCounts.self++;
+      else chatCounts.dm++;
+    }
+    const totalEvents = events.length;
+
+    // Feature / media mix (real counts only)
+    const mixCounts = { media: 0, privacy: 0, ai: 0, other: 0 };
+    for (const e of events) {
+      mixCounts[e.category] = (mixCounts[e.category] || 0) + 1;
+    }
+
+    // Per-command breakdown inside the filtered window
+    const commandBreakdown: Record<string, number> = {};
+    for (const e of commandEvents) {
+      if (e.command) {
+        commandBreakdown[e.command] = (commandBreakdown[e.command] || 0) + 1;
+      }
+    }
+
+    // Real time-bucketed series (7 buckets across the selected window)
+    const bucketCount = 7;
+    const bucketSize = windowMs / bucketCount;
+    const labels: string[] = [];
+    const commandSeries = new Array<number>(bucketCount).fill(0);
+    const vaultSeries = new Array<number>(bucketCount).fill(0);
+
+    for (let i = 0; i < bucketCount; i++) {
+      const bucketEnd = cutoff + (i + 1) * bucketSize;
+      const d = new Date(bucketEnd);
+      labels.push(
+        range === "24h"
+          ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : d.toLocaleDateString([], { month: "short", day: "numeric" })
+      );
+    }
+
+    for (const e of events) {
+      const idx = Math.min(
+        bucketCount - 1,
+        Math.max(0, Math.floor((e.timestamp - cutoff) / bucketSize))
+      );
+      if (e.type === "command") commandSeries[idx]++;
+      else if (e.type === "deleted" || e.type === "viewonce") vaultSeries[idx]++;
+    }
+
+    // Real totals for filtered number or all numbers
+    const allNumbers = Object.values(this.db.numbers);
+    const totalDeletedStored = phone
+      ? (this.db.deletedMessages[phone] || []).length
+      : Object.values(this.db.deletedMessages).reduce((a, b) => a + b.length, 0);
+    const totalPfpsStored = phone
+      ? (this.db.savedPfps[phone] || []).length
+      : Object.values(this.db.savedPfps).reduce((a, b) => a + b.length, 0);
+
+    return {
+      hasData: totalEvents > 0,
+      totalEvents,
+      totalCommands: commandEvents.length,
+      linkedNumbersCount: phone ? (this.db.numbers[phone] ? 1 : 0) : allNumbers.length,
+      totalDeletedVaulted: totalDeletedStored,
+      totalSavedPfps: totalPfpsStored,
+      vaultEventsInWindow: vaultEvents.length,
+      pfpEventsInWindow: pfpEvents.length,
+      chatSources: {
+        ...chatCounts,
+        groupPct: totalEvents ? Math.round((chatCounts.group / totalEvents) * 100) : 0,
+        dmPct: totalEvents ? Math.round((chatCounts.dm / totalEvents) * 100) : 0,
+        selfPct: totalEvents ? Math.round((chatCounts.self / totalEvents) * 100) : 0,
+      },
+      mediaMix: {
+        ...mixCounts,
+        mediaPct: totalEvents ? Math.round((mixCounts.media / totalEvents) * 100) : 0,
+        privacyPct: totalEvents ? Math.round((mixCounts.privacy / totalEvents) * 100) : 0,
+        aiPct: totalEvents ? Math.round((mixCounts.ai / totalEvents) * 100) : 0,
+      },
+      commandBreakdown,
+      timeline: {
+        labels,
+        commands: commandSeries,
+        vaults: vaultSeries,
+      },
+    };
   }
 
   /**

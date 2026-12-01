@@ -177,6 +177,7 @@ export class SocialDownloader {
 
   /**
    * Download audio from YouTube / SoundCloud / etc.
+   * Uses yt-dlp + ffmpeg-static (never requires ffprobe).
    */
   public static async downloadAudio(
     urlOrQuery: string,
@@ -184,51 +185,75 @@ export class SocialDownloader {
   ): Promise<MediaDownloadResult> {
     this.ensureTempDir();
     const timestamp = Date.now();
-    const outputTemplate = path.join(this.TEMP_DIR, `aud_${timestamp}.%(ext)s`);
+    const trimmed = urlOrQuery.trim();
+    const isUrlOrSearch = /^(https?:\/\/|ytsearch\d*:|scsearch\d*:)/i.test(trimmed);
+    const target = isUrlOrSearch ? trimmed : `ytsearch1:${trimmed}`;
+    const rawQueryDisplay = trimmed.replace(/^ytsearch\d*:/i, "").trim();
 
-    const isUrl = /^https?:\/\//i.test(urlOrQuery.trim());
-    const target = isUrl ? urlOrQuery.trim() : `ytsearch1:${urlOrQuery.trim()}`;
+    const rawTemplate = path.join(this.TEMP_DIR, `aud_${timestamp}_raw.%(ext)s`);
+    const finalMp3Path = path.join(this.TEMP_DIR, `aud_${timestamp}.mp3`);
 
     try {
       const info = await this.getInfo(target).catch(() => ({}));
-      const title = info.title || (isUrl ? "Audio" : urlOrQuery);
+      const title = info.title || (/^https?:\/\//i.test(trimmed) ? "Audio" : rawQueryDisplay);
       const uploader = info.uploader || info.artist || info.channel || "";
       const duration = info.duration || 0;
       const thumbnail = info.thumbnail || "";
 
-      const args = [
+      // Step 1: Download best audio (or fallback format 18) WITHOUT invoking ffprobe
+      const dlArgs = [
         "--no-warnings",
         "--no-playlist",
+        "--extractor-args",
+        "youtube:player_client=android,web",
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/18/best",
+        "-o",
+        rawTemplate,
+        target,
       ];
 
-      if (ffmpegBinary) {
-        args.push("--ffmpeg-location", ffmpegBinary);
+      await execFileAsync("yt-dlp", dlArgs, { timeout: 120000 });
+
+      const files = fs.readdirSync(this.TEMP_DIR);
+      const rawMatch = files.find((f) => f.startsWith(`aud_${timestamp}_raw`));
+      if (!rawMatch) {
+        throw new Error("Downloaded audio file not found on disk");
       }
-      args.push("--extractor-args", "youtube:player_client=android,web");
 
-      args.push(
-        "-x",
-        "--audio-format",
-        "mp3",
-        "--audio-quality",
-        "0",
-        "-o",
-        outputTemplate,
-        target
-      );
+      const rawFilePath = path.join(this.TEMP_DIR, rawMatch);
+      let actualFile = rawFilePath;
+      let mimeType = "audio/mp4";
 
-      await execFileAsync("yt-dlp", args, { timeout: 120000 });
+      // Step 2: Convert to clean universal MP3 using bundled ffmpeg-static (zero ffprobe dependency)
+      if (ffmpegBinary) {
+        try {
+          await execFileAsync(
+            ffmpegBinary,
+            [
+              "-y",
+              "-i",
+              rawFilePath,
+              "-vn",
+              "-codec:a",
+              "libmp3lame",
+              "-b:a",
+              "192k",
+              finalMp3Path,
+            ],
+            { timeout: 90000 }
+          );
 
-      const expectedFile = path.join(this.TEMP_DIR, `aud_${timestamp}.mp3`);
-      let actualFile = expectedFile;
-
-      if (!fs.existsSync(actualFile)) {
-        const files = fs.readdirSync(this.TEMP_DIR);
-        const match = files.find((f) => f.startsWith(`aud_${timestamp}`));
-        if (!match) {
-          throw new Error("Downloaded audio file not found on disk");
+          if (fs.existsSync(finalMp3Path) && fs.statSync(finalMp3Path).size > 0) {
+            actualFile = finalMp3Path;
+            mimeType = "audio/mpeg";
+            try {
+              fs.unlinkSync(rawFilePath);
+            } catch (_) {}
+          }
+        } catch (ffErr: any) {
+          console.warn("[SocialDownloader] ffmpeg mp3 transcode fallback to raw audio:", ffErr.message);
         }
-        actualFile = path.join(this.TEMP_DIR, match);
       }
 
       const stats = fs.statSync(actualFile);
@@ -248,7 +273,7 @@ export class SocialDownloader {
         thumbnail,
         filePath: actualFile,
         fileSize: stats.size,
-        mimeType: "audio/mp3",
+        mimeType,
         isAudio: true,
       };
     } catch (error: any) {
@@ -264,8 +289,9 @@ export class SocialDownloader {
     query: string,
     maxSizeMb = 50
   ): Promise<MediaDownloadResult> {
-    const isUrl = /^https?:\/\//i.test(query.trim());
-    const searchTarget = isUrl ? query.trim() : `ytsearch1:${query.trim()}`;
+    const trimmed = query.trim();
+    const isUrlOrSearch = /^(https?:\/\/|ytsearch\d*:)/i.test(trimmed);
+    const searchTarget = isUrlOrSearch ? trimmed : `ytsearch1:${trimmed}`;
     return this.downloadAudio(searchTarget, maxSizeMb);
   }
 }

@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   WASocket,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
@@ -204,7 +205,11 @@ export class WhatsAppClient {
         version,
         logger,
         printQRInTerminal: false,
-        auth: state,
+        auth: {
+          creds: state.creds,
+          // Crucial: Cacheable Signal key store prevents concurrent ratchet corruption ("Bad MAC" / "Waiting for this message")
+          keys: makeCacheableSignalKeyStore(state.keys, logger),
+        },
         browser: Browsers.ubuntu("Chrome"),
         syncFullHistory: false,
         generateHighQualityLinkPreview: true,

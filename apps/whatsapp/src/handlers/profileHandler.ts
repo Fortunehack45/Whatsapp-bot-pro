@@ -61,12 +61,11 @@ export class ProfileHandler {
         `🖼️ *Profile Picture Saved!*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `👤 *Target:* @${targetNumber}\n` +
-        `📱 *Contact ID:* \`${targetJid}\`\n` +
-        `💾 *Dashboard Gallery:* Backed up ✅\n` +
+        `💾 *Saved To:* Your Personal Chat & Dashboard Gallery ✅\n` +
         `🤖 *Fetched by:* ${config.botName}\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `_View and download all saved PFPs anytime in your Web Dashboard!_`;
+        `━━━━━━━━━━━━━━━━━━━━`;
 
+      // 1. Show the profile picture in the current chat (me and the user's chat / group)
       const sentMsg = await sock.sendMessage(chatJid, {
         image: buffer,
         caption: captionText,
@@ -75,6 +74,27 @@ export class ProfileHandler {
 
       if (sentMsg?.key?.id && sentMsg?.message) {
         cacheMessageForRetry(sentMsg.key.id, sentMsg.message);
+      }
+
+      // 2. Also save a copy straight into the user's personal chat with themselves ("Message yourself")
+      const ownerPhoneJid = ownerNumber ? `${ownerNumber}@s.whatsapp.net` : "";
+      if (ownerPhoneJid && chatJid !== ownerPhoneJid) {
+        try {
+          const selfCopy = await sock.sendMessage(ownerPhoneJid, {
+            image: buffer,
+            caption:
+              `💾 *[${config.botName}] Saved Profile Picture Backup*\n\n` +
+              `👤 *User:* @${targetNumber}\n` +
+              `📅 *Saved At:* ${new Date().toLocaleTimeString()}\n` +
+              `_Also backed up to your Dashboard Saved PFPs Gallery._`,
+            mentions: [targetJid],
+          });
+          if (selfCopy?.key?.id && selfCopy?.message) {
+            cacheMessageForRetry(selfCopy.key.id, selfCopy.message);
+          }
+        } catch (copyErr: any) {
+          console.warn("[ProfileHandler] Self-chat backup copy notice:", copyErr?.message);
+        }
       }
     } catch (error: any) {
       console.error("[ProfileHandler] downloadProfilePicture failed:", error.message);
