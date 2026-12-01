@@ -84,6 +84,7 @@ interface BotDatabaseSchema {
   deletedMessages: Record<string, DeletedMessageRecord[]>;
   savedViewOnce: Record<string, SavedViewOnceRecord[]>;
   savedPfps: Record<string, SavedPfpRecord[]>;
+  welcomedUsers: Record<string, number>;
   events: AnalyticsEventRecord[];
   stats: {
     commandsExecuted: number;
@@ -123,6 +124,7 @@ export class FirebaseBotService {
     deletedMessages: {},
     savedViewOnce: {},
     savedPfps: {},
+    welcomedUsers: {},
     events: [],
     stats: { commandsExecuted: 0, commandBreakdown: {}, lastReset: Date.now() },
   };
@@ -161,6 +163,7 @@ export class FirebaseBotService {
           deletedMessages: parsed.deletedMessages || {},
           savedViewOnce: parsed.savedViewOnce || {},
           savedPfps: parsed.savedPfps || {},
+          welcomedUsers: parsed.welcomedUsers || {},
           events: Array.isArray(parsed.events) ? parsed.events : [],
           stats: {
             commandsExecuted: parsed.stats?.commandsExecuted || 0,
@@ -207,6 +210,7 @@ export class FirebaseBotService {
           deletedMessages: { ...this.db.deletedMessages, ...(res.data.deletedMessages || {}) },
           savedViewOnce: { ...this.db.savedViewOnce, ...(res.data.savedViewOnce || {}) },
           savedPfps: { ...this.db.savedPfps, ...(res.data.savedPfps || {}) },
+          welcomedUsers: { ...this.db.welcomedUsers, ...(res.data.welcomedUsers || {}) },
           events: Array.isArray(res.data.events) ? res.data.events : this.db.events,
           stats: {
             commandsExecuted: Math.max(
@@ -693,6 +697,26 @@ export class FirebaseBotService {
     if (this.db.events.length > 2000) {
       this.db.events = this.db.events.slice(-2000);
     }
+  }
+
+  /**
+   * Check whether a user (JID or Telegram ID) has already received the first-time welcome message
+   */
+  public static hasBeenWelcomed(userKey: string): boolean {
+    this.init();
+    const clean = userKey.split(":")[0].trim().toLowerCase();
+    return Boolean(this.db.welcomedUsers?.[clean]);
+  }
+
+  /**
+   * Mark a user as welcomed so they only receive the welcome message once
+   */
+  public static markWelcomed(userKey: string) {
+    this.init();
+    const clean = userKey.split(":")[0].trim().toLowerCase();
+    if (!this.db.welcomedUsers) this.db.welcomedUsers = {};
+    this.db.welcomedUsers[clean] = Date.now();
+    this.persist();
   }
 
   /**

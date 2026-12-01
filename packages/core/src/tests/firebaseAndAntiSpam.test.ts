@@ -15,14 +15,21 @@ test("Pure TS DES-ECB encrypts and decrypts JioSaavn URLs accurately", () => {
   assert.strictEqual(directDecrypted, sampleUrl);
 });
 
-test("AntiSpamEngine deduplicates IDs, rejects stale backlog, and rate-limits floods", () => {
-  AntiSpamEngine.reset();
+test("AntiSpamEngine deduplicates IDs across restarts, rejects pre-boot replays, and rate-limits floods", () => {
   const nowSec = Math.floor(Date.now() / 1000);
+  AntiSpamEngine.reset(Date.now() - 10_000);
 
-  // First arrival allowed
-  assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_1", nowSec), true);
-  // Duplicate ID blocked
-  assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_1", nowSec), false);
+  // First arrival after boot allowed
+  assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_persist_1", nowSec), true);
+  // Duplicate ID blocked immediately
+  assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_persist_1", nowSec), false);
+  // Simulate full server restart (reload from disk) -> STILL blocked!
+  AntiSpamEngine.reloadFromDisk(Date.now() - 10_000);
+  assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_persist_1", nowSec), false);
+
+  // Message sent 30 seconds BEFORE bot booted is rejected even if unseen (prevents restart replay!)
+  AntiSpamEngine.reset(Date.now());
+  assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_before_boot", nowSec - 30), false);
   // Stale message from 10 minutes ago blocked
   assert.strictEqual(AntiSpamEngine.shouldProcessMessage("msg_old", nowSec - 600), false);
 

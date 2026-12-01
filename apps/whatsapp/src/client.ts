@@ -112,6 +112,31 @@ export function getCachedRawMessage(id: string): proto.IMessage | undefined {
   return rawMessageCache.get(id);
 }
 
+function parseTimestampSeconds(rawTs: any): number {
+  if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+    return rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+  }
+  if (typeof rawTs === "bigint") {
+    const n = Number(rawTs);
+    return n > 1e12 ? Math.floor(n / 1000) : n;
+  }
+  if (typeof rawTs === "string" && /^\d+$/.test(rawTs.trim())) {
+    const n = Number(rawTs.trim());
+    return n > 1e12 ? Math.floor(n / 1000) : n;
+  }
+  if (rawTs && typeof rawTs === "object") {
+    if (typeof rawTs.toNumber === "function") {
+      const n = rawTs.toNumber();
+      return n > 1e12 ? Math.floor(n / 1000) : n;
+    }
+    if (typeof rawTs.low === "number") {
+      const n = rawTs.low >>> 0;
+      return n > 1e12 ? Math.floor(n / 1000) : n;
+    }
+  }
+  return 0;
+}
+
 export class WhatsAppClient {
   private static instance: WhatsAppClient | null = null;
   public sock: WASocket | null = null;
@@ -367,6 +392,8 @@ export class WhatsAppClient {
           this.latestQrDataUrl = null;
           this.latestPairingCode = null;
           this.activeUser = this.sock?.user || null;
+          // Anchor boot cutoff so any queued offline messages from before reconnect never re-run
+          AntiSpamEngine.setBootTime(Date.now());
 
           const userNumber = this.sock?.user?.id ? this.sock.user.id.split(":")[0] : "Bot";
           console.log(
@@ -416,6 +443,11 @@ export class WhatsAppClient {
         for (const r of reactions) {
           try {
             if (r.key && r.reaction) {
+              const tsSec = parseTimestampSeconds((r.reaction as any).senderTimestampMs);
+              const reactId = `direct_react:${r.reaction.key?.id || r.key.id}:${r.reaction.text || ""}`;
+              if (!AntiSpamEngine.shouldProcessMessage(reactId, tsSec)) {
+                continue;
+              }
               await ReactionHandler.handleDirectReaction(this.sock!, r.key, r.reaction);
             }
           } catch (err: any) {
@@ -469,9 +501,12 @@ export class WhatsAppClient {
             continue;
           }
 
-          // Reaction messages inside upsert
+          // Reaction messages inside upsert (guarded against replay on restart)
           if (msg.message?.reactionMessage) {
-            await ReactionHandler.handleReaction(this.sock!, msg);
+            const rTs = parseTimestampSeconds(msg.messageTimestamp);
+            if (type !== "append" && AntiSpamEngine.shouldProcessMessage(`react:${msg.key.id}`, rTs)) {
+              await ReactionHandler.handleReaction(this.sock!, msg);
+            }
             continue;
           }
 
@@ -486,15 +521,8 @@ export class WhatsAppClient {
             continue;
           }
 
-          // Drop messages older than 2 minutes (offline queue backlog catch-up)
-          // Note: AntiSpamEngine.shouldProcessMessage expects Unix timestamp in SECONDS
-          const rawTs = msg.messageTimestamp;
-          const msgTimestampSeconds =
-            typeof rawTs === "number"
-              ? rawTs
-              : rawTs && typeof (rawTs as any).toNumber === "function"
-                ? (rawTs as any).toNumber()
-                : Math.floor(Date.now() / 1000);
+          // Drop any previously processed message OR any message sent before this bot booted
+          const msgTimestampSeconds = parseTimestampSeconds(msg.messageTimestamp);
           if (!AntiSpamEngine.shouldProcessMessage(msg.key.id, msgTimestampSeconds)) {
             continue;
           }

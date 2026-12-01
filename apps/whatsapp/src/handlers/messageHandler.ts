@@ -19,6 +19,7 @@ import {
   SystemInfo,
   AntiSpamEngine,
   FirebaseBotService,
+  buildWelcomeMessage,
 } from "@bot/core";
 import { ViewOnceHandler } from "./viewOnceHandler.js";
 import { GroupHandler } from "./groupHandler.js";
@@ -191,10 +192,35 @@ export class MessageHandler {
         : "dm";
     FirebaseBotService.incrementCommandCount(command, chatSource, ownerNumber || "");
 
+    // First-time stylish calligraphy/gothic welcome message (sent ONCE per new user, persisted!)
+    const welcomeUserKey = msg.key.fromMe ? (ownerPhoneJid || senderJid) : senderJid;
+    if (command !== "welcome" && welcomeUserKey && !FirebaseBotService.hasBeenWelcomed(welcomeUserKey)) {
+      FirebaseBotService.markWelcomed(welcomeUserKey);
+      try {
+        const displayName = msg.pushName || (msg.key.fromMe ? sock.user?.name : "");
+        await sock.sendMessage(
+          chatJid,
+          { text: buildWelcomeMessage(displayName, config.botPrefix) },
+          { quoted: msg }
+        );
+      } catch (_) {}
+    }
+
     console.log(`[WhatsApp Command] '${command}' from ${senderJid} in ${chatJid}`);
 
     try {
       switch (command) {
+        // Stylish Welcome Card
+        case "welcome": {
+          const displayName = msg.pushName || (msg.key.fromMe ? sock.user?.name : "");
+          await sock.sendMessage(
+            chatJid,
+            { text: buildWelcomeMessage(displayName, config.botPrefix) },
+            { quoted: msg }
+          );
+          break;
+        }
+
         // Ping / Diagnostics Command
         case "ping":
         case "speed":

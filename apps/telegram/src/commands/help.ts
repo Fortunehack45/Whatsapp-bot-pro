@@ -1,5 +1,5 @@
 import { Composer, InlineKeyboard } from "grammy";
-import { config } from "@bot/core";
+import { config, buildWelcomeMessage } from "@bot/core";
 
 export const helpComposer = new Composer();
 
@@ -22,7 +22,15 @@ function getBackKeyboard() {
   return new InlineKeyboard().text("« Back to Menu", "help_main");
 }
 
-helpComposer.command(["start", "help"], async (ctx) => {
+helpComposer.command("start", async (ctx) => {
+  const welcomeText = buildWelcomeMessage(ctx.from?.first_name, "/");
+  await ctx.reply(welcomeText, {
+    reply_markup: getMainMenuKeyboard(),
+    parse_mode: "Markdown",
+  });
+});
+
+helpComposer.command("help", async (ctx) => {
   const welcomeText =
     `👋 Hello, *${ctx.from?.first_name || "there"}*!\n\n` +
     `Welcome to *${config.botName}* — your all-in-one downloader, media, and assistant bot!\n\n` +
