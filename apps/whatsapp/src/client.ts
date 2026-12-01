@@ -99,48 +99,9 @@ function scheduleLidMapPersist() {
 }
 
 /**
- * Safely trim bloated Signal session files (> 10 closed sessions) while preserving
- * the active open session (closed === -1) and the 3 most recent closed sessions.
- * Prevents cascading Bad MAC / Closed Session loops without forcing a logout.
+ * Return owner's canonical self-chat JID (@s.whatsapp.net preferred in Baileys v6
+ * to avoid parallel meMsg/otherMsg encryption race on owner LID).
  */
-export function sanitizeBloatedSignalSessions(authDir: string): number {
-  let trimmedFiles = 0;
-  try {
-    if (!fs.existsSync(authDir)) return 0;
-    const files = fs.readdirSync(authDir);
-    for (const file of files) {
-      if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
-      const fullPath = path.join(authDir, file);
-      try {
-        const raw = fs.readFileSync(fullPath, "utf8");
-        const data = JSON.parse(raw);
-        const sessions = data?._sessions;
-        if (!sessions || typeof sessions !== "object") continue;
-
-        const entries = Object.entries(sessions) as Array<[string, any]>;
-        const closedEntries = entries.filter(([, s]) => s?.indexInfo?.closed !== -1);
-        if (closedEntries.length <= 6) continue;
-
-        const openEntries = entries.filter(([, s]) => s?.indexInfo?.closed === -1);
-        closedEntries.sort((a, b) => (b[1]?.indexInfo?.used || 0) - (a[1]?.indexInfo?.used || 0));
-        const keptClosed = closedEntries.slice(0, 3);
-
-        const nextSessions: Record<string, any> = {};
-        for (const [k, v] of [...openEntries, ...keptClosed]) {
-          nextSessions[k] = v;
-        }
-        const nextData = { ...data, _sessions: nextSessions };
-        fs.writeFileSync(fullPath, JSON.stringify(nextData));
-        trimmedFiles += 1;
-        console.log(
-          `[Signal] 🧹 Trimmed bloated session ${file}: ${entries.length} -> ${Object.keys(nextSessions).length} chains`
-        );
-      } catch (_) {}
-    }
-  } catch (_) {}
-  return trimmedFiles;
-}
-
 export function getOwnerSelfJid(sock?: WASocket | null): string {
   const ownerPhone = sock?.user?.id ? sock.user.id.split(":")[0] : config.waOwnerNumber;
   if (ownerPhone) return `${ownerPhone}@s.whatsapp.net`;
@@ -447,9 +408,6 @@ export class WhatsAppClient {
           console.warn("[WhatsApp] Could not restore from WA_SESSION_DATA:", e.message);
         }
       }
-
-      // Auto-heal bloated Signal session files (prevents Bad MAC / Closing Session storms)
-      sanitizeBloatedSignalSessions(this.authDir);
 
       const browserConfig = getConfiguredBrowser();
       this.pairedProfile = this.detectPairedProfile(browserConfig.profile);

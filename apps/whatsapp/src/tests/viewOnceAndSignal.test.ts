@@ -1,10 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { ViewOnceHandler } from "../handlers/viewOnceHandler.js";
-import { sanitizeBloatedSignalSessions } from "../client.js";
 import { MediaCache, FirebaseBotService } from "@bot/core";
 
 test("ViewOnceHandler extracts media across all WhatsApp wrapper layers and validates mediaKey", () => {
@@ -116,29 +112,4 @@ test("ViewOnceHandler.deliverViewOnceToPrivate saves to Dashboard Vault AND deli
 
   // Clean up test artifact from MediaCache
   MediaCache.deleteViewOnce(testId);
-});
-
-test("sanitizeBloatedSignalSessions trims bloated closed chains while preserving open session", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "signal_trim_test_"));
-  try {
-    const sessions: Record<string, any> = {
-      open_key: { indexInfo: { closed: -1, used: 99999 } },
-    };
-    for (let i = 0; i < 41; i++) {
-      sessions[`closed_${i}`] = { indexInfo: { closed: 1000 + i, used: 1000 + i } };
-    }
-    const filePath = path.join(tmpDir, "session-210458011262992.0.json");
-    fs.writeFileSync(filePath, JSON.stringify({ _sessions: sessions, version: "v1" }));
-
-    const trimmed = sanitizeBloatedSignalSessions(tmpDir);
-    assert.strictEqual(trimmed, 1);
-
-    const after = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    const keys = Object.keys(after._sessions);
-    assert.strictEqual(keys.length, 4); // 1 open + 3 most recent closed
-    assert.ok(after._sessions.open_key, "Open session must be preserved");
-    assert.ok(after._sessions.closed_40, "Most recent closed session must be preserved");
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
 });
