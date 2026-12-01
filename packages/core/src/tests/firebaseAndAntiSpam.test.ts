@@ -81,6 +81,21 @@ test("FirebaseBotService supports multi-user auth, multi-number vault, PFPs, and
   assert.ok(deleted.length >= 1);
   assert.strictEqual(deleted[0].text, "Secret message before delete");
 
+  // Save View-Once media under number ending in 65
+  await FirebaseBotService.saveViewOnceMedia(phone65, {
+    id: `vo_${Date.now()}`,
+    senderJid: "2348011111111@s.whatsapp.net",
+    senderNumber: "2348011111111",
+    fromChatJid: "2348011111111@s.whatsapp.net",
+    mediaType: "image",
+    mediaBase64: "iVBORw0KGgo=",
+    caption: "View-Once test photo",
+    timestamp: Date.now(),
+  });
+  const savedVo = FirebaseBotService.getSavedViewOnce(phone65);
+  assert.ok(savedVo.length >= 1);
+  assert.strictEqual(savedVo[0].mediaType, "image");
+
   // Save PFP under number ending in 65
   await FirebaseBotService.saveProfilePicture(phone65, {
     id: `pfp_${Date.now()}`,

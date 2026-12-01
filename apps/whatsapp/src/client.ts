@@ -108,6 +108,10 @@ export function cacheMessageForRetry(id: string, message: proto.IMessage) {
   }
 }
 
+export function getCachedRawMessage(id: string): proto.IMessage | undefined {
+  return rawMessageCache.get(id);
+}
+
 export class WhatsAppClient {
   private static instance: WhatsAppClient | null = null;
   public sock: WASocket | null = null;
@@ -436,6 +440,26 @@ export class WhatsAppClient {
           // Always cache in retry map to satisfy Signal retry receipts
           cacheMessageForRetry(msg.key.id, msg.message);
 
+          // Always cache non-status DM messages in DmMessageStore BEFORE append/filter checks
+          // so View-Once ❤️ reactions and Anti-Delete recovery never miss a message
+          if (msg.key.remoteJid && msg.key.remoteJid !== "status@broadcast" && !msg.key.remoteJid.endsWith("@g.us")) {
+            if (!DmMessageStore.get(msg.key.id)) {
+              DmMessageStore.set({
+                id: msg.key.id,
+                senderJid: msg.key.participant || msg.key.remoteJid,
+                chatJid: msg.key.remoteJid,
+                timestamp: Date.now(),
+                rawMessage: msg,
+              });
+            }
+          }
+
+          // Log non-text media keys cleanly so View-Once arrivals are always traceable
+          const msgKeys = Object.keys(msg.message).filter((k) => k !== "messageContextInfo");
+          if (msgKeys.some((k) => /viewonce|image|video|audio|ptv|ephemeral|deviceSent/i.test(k))) {
+            console.log(`[WA Upsert] id=${msg.key.id} type=${type} fromMe=${Boolean(msg.key.fromMe)} jid=${msg.key.remoteJid} keys=${msgKeys.join(",")}`);
+          }
+
           // Intercept & pre-buffer any view-once media immediately upon arrival
           ViewOnceHandler.handleIncomingMessage(this.sock!, msg);
 
@@ -480,11 +504,35 @@ export class WhatsAppClient {
         }
       });
 
-      // Also listen to messages.update for revokes that arrive as status updates
+      // Listen to messages.update for BOTH revokes AND Signal-retried decrypted messages (critical for View-Once!)
       this.sock.ev.on("messages.update", async (updates) => {
         for (const update of updates) {
-          if (update.update?.message?.protocolMessage) {
-            await AntiDeleteHandler.handleRevoke(this.sock!, update as any);
+          const updatedMsg = update.update?.message;
+          if (!updatedMsg) continue;
+
+          const syntheticMsg: WAMessage = {
+            key: update.key,
+            message: updatedMsg,
+          } as WAMessage;
+
+          if (update.key?.id) {
+            cacheMessageForRetry(update.key.id, updatedMsg);
+            if (update.key.remoteJid && update.key.remoteJid !== "status@broadcast" && !update.key.remoteJid.endsWith("@g.us")) {
+              DmMessageStore.set({
+                id: update.key.id,
+                senderJid: update.key.participant || update.key.remoteJid,
+                chatJid: update.key.remoteJid,
+                timestamp: Date.now(),
+                rawMessage: syntheticMsg,
+              });
+            }
+          }
+
+          // Intercept View-Once that decrypted after a Signal retry receipt!
+          ViewOnceHandler.handleIncomingMessage(this.sock!, syntheticMsg);
+
+          if (updatedMsg.protocolMessage) {
+            await AntiDeleteHandler.handleRevoke(this.sock!, syntheticMsg);
           }
         }
       });

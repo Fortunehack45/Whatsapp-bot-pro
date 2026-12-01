@@ -63,62 +63,67 @@ export class ViewOnceHandler {
   }
 
   /**
-   * Unwrap all container layers (deviceSentMessage, ephemeralMessage, viewOnce*, futureProof, etc.)
+   * Recursively search any WhatsApp protobuf message tree for View-Once media
+   * (future-proof against any wrapper key like viewOnceMessageV2, ephemeralMessage, deviceSentMessage, etc.)
    */
-  private static unwrapLayers(rawMsg: any): { inner: any; isViewOnce: boolean } {
-    let m: any = rawMsg;
-    let isViewOnce = false;
+  private static findMediaRecursive(
+    node: any,
+    insideViewOnce: boolean,
+    requireViewOnce: boolean,
+    depth = 0
+  ): ExtractedViewOnceMedia | null {
+    if (!node || typeof node !== "object" || depth > 12) return null;
 
-    for (let i = 0; i < 12; i++) {
-      if (!m || typeof m !== "object") break;
-
-      if (m.deviceSentMessage?.message) {
-        m = m.deviceSentMessage.message;
-        continue;
+    if (node.imageMessage && typeof node.imageMessage === "object") {
+      const vo = insideViewOnce || Boolean(node.imageMessage.viewOnce);
+      if (!requireViewOnce || vo) {
+        return {
+          mediaType: "image",
+          innerPayload: { imageMessage: node.imageMessage },
+          caption: node.imageMessage.caption || "",
+          rawMedia: node.imageMessage,
+        };
       }
-      if (m.ephemeralMessage?.message) {
-        m = m.ephemeralMessage.message;
-        continue;
-      }
-      if (m.documentWithCaptionMessage?.message) {
-        m = m.documentWithCaptionMessage.message;
-        continue;
-      }
-      if (m.editedMessage?.message) {
-        m = m.editedMessage.message;
-        continue;
-      }
-      if (m.associatedChildMessage?.message) {
-        m = m.associatedChildMessage.message;
-        continue;
-      }
-      if (m.groupStatusMessage?.message) {
-        m = m.groupStatusMessage.message;
-        continue;
-      }
-      if (m.futureProofMessage?.message) {
-        m = m.futureProofMessage.message;
-        continue;
-      }
-      if (m.viewOnceMessage?.message) {
-        isViewOnce = true;
-        m = m.viewOnceMessage.message;
-        continue;
-      }
-      if (m.viewOnceMessageV2?.message) {
-        isViewOnce = true;
-        m = m.viewOnceMessageV2.message;
-        continue;
-      }
-      if (m.viewOnceMessageV2Extension?.message) {
-        isViewOnce = true;
-        m = m.viewOnceMessageV2Extension.message;
-        continue;
-      }
-      break;
     }
 
-    return { inner: m, isViewOnce };
+    const vid = node.videoMessage || node.ptvMessage;
+    if (vid && typeof vid === "object") {
+      const vo = insideViewOnce || Boolean(vid.viewOnce);
+      if (!requireViewOnce || vo) {
+        return {
+          mediaType: "video",
+          innerPayload: { videoMessage: vid },
+          caption: vid.caption || "",
+          rawMedia: vid,
+        };
+      }
+    }
+
+    if (node.audioMessage && typeof node.audioMessage === "object") {
+      const vo = insideViewOnce || Boolean(node.audioMessage.viewOnce);
+      if (!requireViewOnce || vo) {
+        return {
+          mediaType: "audio",
+          innerPayload: { audioMessage: node.audioMessage },
+          caption: "View-Once Voice Note",
+          rawMedia: node.audioMessage,
+        };
+      }
+    }
+
+    for (const [key, val] of Object.entries(node)) {
+      if (!val || typeof val !== "object" || Buffer.isBuffer(val) || Array.isArray(val)) {
+        continue;
+      }
+      if (key === "contextInfo" || key === "quotedMessage" || key === "messageContextInfo") {
+        continue;
+      }
+      const nextInsideVo = insideViewOnce || /viewonce/i.test(key);
+      const found = this.findMediaRecursive(val, nextInsideVo, requireViewOnce, depth + 1);
+      if (found) return found;
+    }
+
+    return null;
   }
 
   /**
@@ -126,47 +131,7 @@ export class ViewOnceHandler {
    */
   public static extractViewOnce(msg: WAMessage): ExtractedViewOnceMedia | null {
     if (!msg.message) return null;
-
-    const { inner: m, isViewOnce: wrappedAsViewOnce } = this.unwrapLayers(msg.message);
-    if (!m) return null;
-
-    let isViewOnce = wrappedAsViewOnce;
-    if (m.imageMessage?.viewOnce) isViewOnce = true;
-    if (m.videoMessage?.viewOnce) isViewOnce = true;
-    if (m.audioMessage?.viewOnce) isViewOnce = true;
-    if (m.ptvMessage?.viewOnce) isViewOnce = true;
-
-    if (!isViewOnce) return null;
-
-    if (m.imageMessage) {
-      return {
-        mediaType: "image",
-        innerPayload: { imageMessage: m.imageMessage },
-        caption: m.imageMessage.caption || "",
-        rawMedia: m.imageMessage,
-      };
-    }
-
-    if (m.videoMessage || m.ptvMessage) {
-      const vid = m.videoMessage || m.ptvMessage;
-      return {
-        mediaType: "video",
-        innerPayload: { videoMessage: vid },
-        caption: vid.caption || "",
-        rawMedia: vid,
-      };
-    }
-
-    if (m.audioMessage) {
-      return {
-        mediaType: "audio",
-        innerPayload: { audioMessage: m.audioMessage },
-        caption: "View-Once Voice Note",
-        rawMedia: m.audioMessage,
-      };
-    }
-
-    return null;
+    return this.findMediaRecursive(msg.message, false, true, 0);
   }
 
   /**
@@ -174,35 +139,7 @@ export class ViewOnceHandler {
    */
   public static extractQuotedMedia(quotedMessage: any): ExtractedViewOnceMedia | null {
     if (!quotedMessage) return null;
-    const { inner: m } = this.unwrapLayers(quotedMessage);
-    if (!m) return null;
-
-    if (m.imageMessage) {
-      return {
-        mediaType: "image",
-        innerPayload: { imageMessage: m.imageMessage },
-        caption: m.imageMessage.caption || "",
-        rawMedia: m.imageMessage,
-      };
-    }
-    if (m.videoMessage || m.ptvMessage) {
-      const vid = m.videoMessage || m.ptvMessage;
-      return {
-        mediaType: "video",
-        innerPayload: { videoMessage: vid },
-        caption: vid.caption || "",
-        rawMedia: vid,
-      };
-    }
-    if (m.audioMessage) {
-      return {
-        mediaType: "audio",
-        innerPayload: { audioMessage: m.audioMessage },
-        caption: "Voice Note",
-        rawMedia: m.audioMessage,
-      };
-    }
-    return null;
+    return this.findMediaRecursive(quotedMessage, false, false, 0);
   }
 
   /**

@@ -1,8 +1,30 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import crypto from "node:crypto";
 import { config, SystemInfo, FirebaseBotService } from "@bot/core";
 import { createTelegramBot } from "../apps/telegram/dist/bot.js";
 import { webhookCallback } from "grammy";
 import { WhatsAppClient } from "../apps/whatsapp/dist/client.js";
+
+const ADMIN_TOKEN_SECRET =
+  process.env.ADMIN_PANEL_SECRET ||
+  crypto.createHash("sha256").update(`omnibot-admin-${process.env.BOT_NAME || "OmniBot"}`).digest("hex");
+
+function createAdminToken(email: string): string {
+  const payload = Buffer.from(JSON.stringify({ email, role: "admin", iat: Date.now() })).toString("base64url");
+  const sig = crypto.createHmac("sha256", ADMIN_TOKEN_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(authHeader?: string): boolean {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const token = authHeader.slice(7).trim();
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return false;
+  const expected = crypto.createHmac("sha256", ADMIN_TOKEN_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 let tgWebhookHandler: any = null;
 
@@ -348,8 +370,32 @@ export default async function handler(
     return res.end(JSON.stringify({ success: true, analytics }));
   }
 
-  // 14. Admin Stats API
+  // 14. Admin Panel Auth Login (Standalone /admin only — never linked from main dashboard)
+  if (url === "/api/admin/login" && req.method === "POST") {
+    try {
+      const body = await parseJsonBody(req);
+      const email = (body.email || "").trim().toLowerCase();
+      const password = body.password || "";
+      const user = await FirebaseBotService.authenticateUser({ email, password });
+      if (user.role !== "admin") {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ error: "Administrator privileges required." }));
+      }
+      const token = createAdminToken(user.email);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ success: true, token, user }));
+    } catch (err: any) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: err.message || "Invalid admin credentials." }));
+    }
+  }
+
+  // 15. Admin Stats API (Requires valid Admin Bearer token)
   if (url === "/api/admin/stats" && req.method === "GET") {
+    if (!verifyAdminToken(req.headers.authorization)) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Admin authentication required." }));
+    }
     const adminStats = FirebaseBotService.getAdminStats();
     const users = FirebaseBotService.getAllUsers();
     const numbers = FirebaseBotService.getAllConnectedNumbers();
@@ -362,6 +408,151 @@ export default async function handler(
         numbers,
       })
     );
+  }
+
+  // 16. Standalone Admin Panel UI (ONLY accessible directly at /admin — zero links from /)
+  if (url === "/admin" || url === "/admin/") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return res.end(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${config.botName} — Standalone Admin Console</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    body { background: #FAFAFC; color: #111827; font-family: 'Inter', -apple-system, sans-serif; }
+    .card { background: #FFFFFF; border: 1px solid #EAECEF; border-radius: 14px; }
+    .pill { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 9px; font-size: 13px; color: #374151; }
+  </style>
+</head>
+<body class="min-h-screen bg-[#FAFAFC] text-gray-900 antialiased">
+  <!-- Admin Login Gate -->
+  <div id="admin-login-view" class="min-h-screen flex items-center justify-center p-4">
+    <div class="card w-full max-w-sm p-6 space-y-4 shadow-sm">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-[#631BFF] text-white flex items-center justify-center"><i data-lucide="shield" class="w-5 h-5"></i></div>
+        <div>
+          <h1 class="text-[15px] font-bold text-gray-900">${config.botName} Admin Console</h1>
+          <p class="text-[12px] text-gray-500">Restricted platform database metrics</p>
+        </div>
+      </div>
+      <div id="adm-err" class="hidden text-[12px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"></div>
+      <div class="space-y-3">
+        <div>
+          <label class="text-[12px] font-medium text-gray-700 block mb-1">Admin Email</label>
+          <input id="adm-email" type="email" value="admin@omnibot.io" class="w-full pill px-3 py-2 font-mono focus:outline-none focus:border-[#631BFF]" />
+        </div>
+        <div>
+          <label class="text-[12px] font-medium text-gray-700 block mb-1">Password</label>
+          <input id="adm-pass" type="password" placeholder="Enter admin password" class="w-full pill px-3 py-2 font-mono focus:outline-none focus:border-[#631BFF]" />
+        </div>
+      </div>
+      <button onclick="adminLogin()" class="w-full py-2.5 rounded-[10px] bg-[#631BFF] hover:bg-[#5111DB] text-white text-[13px] font-semibold transition">Sign In to Admin Panel</button>
+    </div>
+  </div>
+
+  <!-- Admin Dashboard Content -->
+  <div id="admin-main-view" class="hidden min-h-screen flex flex-col">
+    <header class="h-14 bg-white border-b border-[#EAECEF] px-4 flex items-center justify-between sticky top-0 z-20">
+      <div class="flex items-center gap-2.5">
+        <div class="w-8 h-8 rounded-lg bg-[#631BFF] text-white flex items-center justify-center"><i data-lucide="shield" class="w-4 h-4"></i></div>
+        <span class="text-[15px] font-semibold text-gray-900">${config.botName} — Platform Admin Panel</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button onclick="fetchAdminStats()" class="pill px-3 py-1.5 font-medium flex items-center gap-1.5"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Refresh</button>
+        <button onclick="adminLogout()" class="pill px-3 py-1.5 font-medium text-rose-600">Sign Out</button>
+      </div>
+    </header>
+    <main class="w-full px-3 lg:px-4 py-4 space-y-4">
+      <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <div class="card p-4"><div class="text-[12px] text-gray-500">Registered Users</div><div id="a-users" class="text-[26px] font-semibold tabular-nums mt-1">0</div></div>
+        <div class="card p-4"><div class="text-[12px] text-gray-500">Connected Numbers</div><div id="a-numbers" class="text-[26px] font-semibold tabular-nums mt-1">0</div></div>
+        <div class="card p-4"><div class="text-[12px] text-gray-500">Saved View-Once</div><div id="a-viewonce" class="text-[26px] font-semibold tabular-nums mt-1">0</div></div>
+        <div class="card p-4"><div class="text-[12px] text-gray-500">Deleted Msgs Vaulted</div><div id="a-deleted" class="text-[26px] font-semibold tabular-nums mt-1">0</div></div>
+        <div class="card p-4"><div class="text-[12px] text-gray-500">Saved PFPs</div><div id="a-pfps" class="text-[26px] font-semibold tabular-nums mt-1">0</div></div>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="card p-5">
+          <h2 class="text-[14.5px] font-semibold mb-3">Registered User Directory</h2>
+          <div class="overflow-x-auto"><table class="w-full text-left text-[13px]"><thead><tr class="border-b border-[#EAECEF] text-gray-500 text-[12px]"><th class="pb-2">User / Email</th><th class="pb-2">Role</th><th class="pb-2">Joined</th></tr></thead><tbody id="a-users-body" class="divide-y divide-[#EAECEF]"></tbody></table></div>
+        </div>
+        <div class="card p-5">
+          <h2 class="text-[14.5px] font-semibold mb-3">All Connected WhatsApp Numbers</h2>
+          <div class="overflow-x-auto"><table class="w-full text-left text-[13px]"><thead><tr class="border-b border-[#EAECEF] text-gray-500 text-[12px]"><th class="pb-2">Phone Number</th><th class="pb-2">Label</th><th class="pb-2">Status</th></tr></thead><tbody id="a-numbers-body" class="divide-y divide-[#EAECEF]"></tbody></table></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    let adminToken = sessionStorage.getItem('omni_admin_token') || '';
+    async function adminLogin() {
+      const email = document.getElementById('adm-email').value.trim();
+      const password = document.getElementById('adm-pass').value;
+      const err = document.getElementById('adm-err');
+      err.classList.add('hidden');
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+      const data = await res.json();
+      if (res.ok && data.token) {
+        adminToken = data.token;
+        sessionStorage.setItem('omni_admin_token', adminToken);
+        showAdminMain();
+      } else {
+        err.textContent = data.error || 'Login failed';
+        err.classList.remove('hidden');
+      }
+    }
+    function adminLogout() {
+      adminToken = '';
+      sessionStorage.removeItem('omni_admin_token');
+      document.getElementById('admin-main-view').classList.add('hidden');
+      document.getElementById('admin-login-view').classList.remove('hidden');
+    }
+    async function showAdminMain() {
+      document.getElementById('admin-login-view').classList.add('hidden');
+      document.getElementById('admin-main-view').classList.remove('hidden');
+      await fetchAdminStats();
+    }
+    async function fetchAdminStats() {
+      const res = await fetch('/api/admin/stats', { headers: { Authorization: 'Bearer ' + adminToken } });
+      if (res.status === 401) return adminLogout();
+      const data = await res.json();
+      if (data.stats) {
+        document.getElementById('a-users').textContent = data.stats.totalUsers;
+        document.getElementById('a-numbers').textContent = data.stats.totalNumbers;
+        document.getElementById('a-viewonce').textContent = data.stats.totalSavedViewOnce || 0;
+        document.getElementById('a-deleted').textContent = data.stats.totalDeletedMessages;
+        document.getElementById('a-pfps').textContent = data.stats.totalSavedPfps;
+      }
+      document.getElementById('a-users-body').innerHTML = (data.users || []).map(u => \`
+        <tr>
+          <td class="py-2.5"><div class="font-semibold">\${u.displayName}</div><div class="text-[11.5px] font-mono text-gray-500">\${u.email}</div></td>
+          <td class="py-2.5"><span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F0FF] text-[#5111DB] uppercase">\${u.role}</span></td>
+          <td class="py-2.5 font-mono text-[12px] text-gray-500">\${new Date(u.createdAt).toLocaleDateString()}</td>
+        </tr>
+      \`).join('');
+      document.getElementById('a-numbers-body').innerHTML = (data.numbers || []).map(n => \`
+        <tr>
+          <td class="py-2.5 font-mono font-semibold">+\${n.phoneNumber}</td>
+          <td class="py-2.5 text-gray-600">\${n.label || 'WhatsApp Line'}</td>
+          <td class="py-2.5"><span class="text-[11px] font-semibold px-2 py-0.5 rounded-full \${n.status === 'connected' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}">\${n.status}</span></td>
+        </tr>
+      \`).join('');
+    }
+    window.addEventListener('DOMContentLoaded', () => {
+      lucide.createIcons();
+      if (adminToken) showAdminMain();
+    });
+  </script>
+</body>
+</html>`);
   }
 
   // =========================================================================
@@ -528,12 +719,8 @@ export default async function handler(
       <div id="setup-progress-label" class="text-[11px] text-gray-500">80% completed</div>
     </div>
 
-    <!-- Bottom Workspace & Admin Links -->
+    <!-- Bottom Workspace Settings Link (Admin Panel is strictly isolated at /admin, never linked here) -->
     <div class="px-3 pb-3 pt-1 border-t border-hairline space-y-0.5">
-      <button onclick="navigate('admin')" id="nav-admin" class="nav-item">
-        <i data-lucide="users" class="w-4 h-4 text-gray-500"></i>
-        <span>Admin Panel</span>
-      </button>
       <button onclick="navigate('settings')" id="nav-settings" class="nav-item">
         <i data-lucide="settings" class="w-4 h-4 text-gray-500"></i>
         <span>Account &amp; Settings</span>
@@ -887,12 +1074,26 @@ export default async function handler(
               <div class="text-[13px] font-semibold text-gray-900">Contact Rules</div>
               <div class="text-[11.5px] text-gray-500">Disable cmds per chat</div>
             </button>
-            <button onclick="navigate('admin')" class="p-3.5 rounded-xl border border-hairline hover:border-violetBrand-200 hover:bg-violetBrand-50/40 text-left transition">
-              <i data-lucide="users" class="w-4 h-4 text-violetBrand-600 mb-2"></i>
-              <div class="text-[13px] font-semibold text-gray-900">Admin Panel</div>
-              <div class="text-[11.5px] text-gray-500">Users &amp; linked lines</div>
+            <button onclick="navigate('viewonce')" class="p-3.5 rounded-xl border border-hairline hover:border-violetBrand-200 hover:bg-violetBrand-50/40 text-left transition">
+              <i data-lucide="eye" class="w-4 h-4 text-violetBrand-600 mb-2"></i>
+              <div class="text-[13px] font-semibold text-gray-900">Saved View-Once</div>
+              <div class="text-[11.5px] text-gray-500">Photos, videos &amp; audio</div>
             </button>
           </div>
+        </div>
+      </div>
+
+      <!-- Live Recent Saved View-Once Strip right on Dashboard Overview -->
+      <div class="card p-5 space-y-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-gray-900">Recent Saved View-Once</h3>
+            <p class="text-[12px] text-gray-500">Decrypted View-Once media automatically backed up here and sent to your personal WhatsApp chat.</p>
+          </div>
+          <button onclick="navigate('viewonce')" class="pill px-3 py-1.5 text-[12px] font-semibold text-violetBrand-600">View All &rarr;</button>
+        </div>
+        <div id="overview-viewonce-strip" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+          <div class="col-span-full py-6 text-center text-[12.5px] text-gray-400">No View-Once media saved yet.</div>
         </div>
       </div>
     </main>
@@ -1119,77 +1320,7 @@ export default async function handler(
       <div id="commands-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"></div>
     </main>
 
-    <!-- ================= PAGE 9: ADMIN PANEL ================= -->
-    <main id="page-admin" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 class="text-[18px] font-semibold text-gray-900">Database &amp; Admin Panel</h2>
-          <p class="text-[13px] text-gray-500">Measure total registered users, total linked WhatsApp numbers, vaulted deletions, and saved PFPs across the entire platform.</p>
-        </div>
-        <button onclick="loadAdminData()" class="pill px-3 py-1.5 font-medium flex items-center gap-1.5">
-          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sync Metrics
-        </button>
-      </div>
-
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="card p-5">
-          <div class="text-[12px] text-gray-500 mb-1">Registered Users</div>
-          <div id="admin-kpi-users" class="text-[26px] font-semibold text-gray-900 tabular-nums">1</div>
-          <div class="text-[11.5px] text-violetBrand-600 mt-1">Gmail &amp; Password accounts</div>
-        </div>
-        <div class="card p-5">
-          <div class="text-[12px] text-gray-500 mb-1">Connected Numbers</div>
-          <div id="admin-kpi-numbers" class="text-[26px] font-semibold text-gray-900 tabular-nums">1</div>
-          <div class="text-[11.5px] text-emerald-600 mt-1">Linked WhatsApp lines</div>
-        </div>
-        <div class="card p-5">
-          <div class="text-[12px] text-gray-500 mb-1">Vaulted Deleted Msgs</div>
-          <div id="admin-kpi-deleted" class="text-[26px] font-semibold text-gray-900 tabular-nums">0</div>
-          <div class="text-[11.5px] text-gray-500 mt-1">Backed up across all lines</div>
-        </div>
-        <div class="card p-5">
-          <div class="text-[12px] text-gray-500 mb-1">Saved HD PFPs</div>
-          <div id="admin-kpi-pfps" class="text-[26px] font-semibold text-gray-900 tabular-nums">0</div>
-          <div class="text-[11.5px] text-gray-500 mt-1">Stored in PFP galleries</div>
-        </div>
-      </div>
-
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="card p-5">
-          <h3 class="text-[14.5px] font-semibold text-gray-900 mb-3">Registered User Directory</h3>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-[13px]">
-              <thead>
-                <tr class="border-b border-hairline text-gray-500 text-[12px]">
-                  <th class="pb-2 font-medium">User &amp; Email</th>
-                  <th class="pb-2 font-medium">Role</th>
-                  <th class="pb-2 font-medium">Joined</th>
-                </tr>
-              </thead>
-              <tbody id="admin-users-table" class="divide-y divide-hairline"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card p-5">
-          <h3 class="text-[14.5px] font-semibold text-gray-900 mb-3">All Connected WhatsApp Numbers</h3>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-[13px]">
-              <thead>
-                <tr class="border-b border-hairline text-gray-500 text-[12px]">
-                  <th class="pb-2 font-medium">Phone Number</th>
-                  <th class="pb-2 font-medium">Label</th>
-                  <th class="pb-2 font-medium">Status</th>
-                </tr>
-              </thead>
-              <tbody id="admin-numbers-table" class="divide-y divide-hairline"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </main>
-
-    <!-- ================= PAGE 10: ACCOUNT & SETTINGS ================= -->
+    <!-- ================= PAGE 9: ACCOUNT & SETTINGS ================= -->
     <main id="page-settings" class="page-view hidden px-3 lg:px-4 py-4 space-y-4 w-full">
       <div>
         <h2 class="text-[18px] font-semibold text-gray-900">Account &amp; Database Settings</h2>
@@ -1322,7 +1453,6 @@ export default async function handler(
       vault: 'Deleted Messages',
       pfps: 'Saved PFPs',
       commands: 'Commands',
-      admin: 'Admin Panel',
       settings: 'Account & Settings',
     };
 
@@ -1392,10 +1522,10 @@ export default async function handler(
 
       toggleMobileSidebar(false);
       if (page === 'analytics') loadRealAnalytics();
+      if (page === 'overview') loadSavedViewOnce();
       if (page === 'viewonce') loadSavedViewOnce();
       if (page === 'vault') loadDeletedMessages();
       if (page === 'pfps') loadSavedPfps();
-      if (page === 'admin') loadAdminData();
       if (page === 'commands') renderCommandsLibrary();
       if (page === 'rules') renderActiveContactRules();
       lucide.createIcons();
@@ -1646,26 +1776,19 @@ export default async function handler(
         document.getElementById('floating-notice-bar')?.classList.toggle('hidden', data.status === 'connected');
 
         await loadNumbers();
-        await syncLiveStats();
         await loadRealAnalytics();
+        await loadSavedViewOnce();
+        updateSetupProgress();
       } catch (_) {}
     }
 
-    async function syncLiveStats() {
-      try {
-        const res = await fetch('/api/admin/stats');
-        const data = await res.json();
-        if (!data.stats) return;
-        latestAdminStats = data.stats;
-
-        // Update setup progress bar based on real completion
-        let done = 3;
-        if (data.stats.totalNumbers > 0) done++;
-        if (currentUser) done++;
-        const pct = Math.min(100, Math.round((done / 5) * 100));
-        document.getElementById('setup-progress-bar').style.width = pct + '%';
-        document.getElementById('setup-progress-label').textContent = pct + '% completed';
-      } catch (_) {}
+    function updateSetupProgress() {
+      let done = 3;
+      if (cachedNumbers.length > 0) done++;
+      if (currentUser) done++;
+      const pct = Math.min(100, Math.round((done / 5) * 100));
+      document.getElementById('setup-progress-bar').style.width = pct + '%';
+      document.getElementById('setup-progress-label').textContent = pct + '% completed';
     }
 
     async function loadNumbers() {
@@ -1806,6 +1929,23 @@ export default async function handler(
           </div>
         \`;
       }).join('');
+
+      // Also update Recent Saved View-Once preview strip on Dashboard Overview
+      const strip = document.getElementById('overview-viewonce-strip');
+      if (strip) {
+        if (cachedViewOnce.length === 0) {
+          strip.innerHTML = '<div class="col-span-full py-6 text-center text-[12.5px] text-gray-400">No View-Once media saved yet.</div>';
+        } else {
+          strip.innerHTML = cachedViewOnce.slice(0, 6).map((v, idx) => \`
+            <div onclick="\${v.mediaType === 'image' ? 'openViewOnceLightbox(' + idx + ')' : "navigate('viewonce')"}" class="rounded-xl border border-hairline overflow-hidden bg-canvas cursor-pointer hover:border-violetBrand-400 transition">
+              \${v.mediaType === 'image'
+                ? \`<img src="data:image/jpeg;base64,\${v.mediaBase64}" class="w-full aspect-square object-cover" />\`
+                : \`<div class="w-full aspect-square flex flex-col items-center justify-center text-violetBrand-600 text-[11px] font-semibold uppercase"><i data-lucide="\${v.mediaType === 'video' ? 'video' : 'mic'}" class="w-6 h-6 mb-1"></i>\${v.mediaType}</div>\`}
+              <div class="p-2 text-[11px] font-mono text-gray-700 truncate">+\${v.senderNumber}</div>
+            </div>
+          \`).join('');
+        }
+      }
       lucide.createIcons();
     }
 
@@ -2036,34 +2176,6 @@ export default async function handler(
           </button>
         </div>
       \`).join('');
-    }
-
-    async function loadAdminData() {
-      try {
-        const res = await fetch('/api/admin/stats');
-        const data = await res.json();
-        if (data.stats) {
-          document.getElementById('admin-kpi-users').textContent = data.stats.totalUsers;
-          document.getElementById('admin-kpi-numbers').textContent = data.stats.totalNumbers;
-          document.getElementById('admin-kpi-deleted').textContent = data.stats.totalDeletedMessages;
-          document.getElementById('admin-kpi-pfps').textContent = data.stats.totalSavedPfps;
-        }
-        document.getElementById('admin-users-table').innerHTML = (data.users || []).map(u => \`
-          <tr>
-            <td class="py-2.5"><div class="font-semibold text-gray-900">\${u.displayName}</div><div class="text-[11.5px] font-mono text-gray-500">\${u.email}</div></td>
-            <td class="py-2.5"><span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-violetBrand-50 text-violetBrand-700 uppercase">\${u.role}</span></td>
-            <td class="py-2.5 text-gray-500 font-mono text-[12px]">\${new Date(u.createdAt).toLocaleDateString()}</td>
-          </tr>
-        \`).join('');
-
-        document.getElementById('admin-numbers-table').innerHTML = (data.numbers || []).map(n => \`
-          <tr>
-            <td class="py-2.5 font-mono font-semibold text-gray-900">+\${n.phoneNumber}</td>
-            <td class="py-2.5 text-gray-600">\${n.label || 'WhatsApp Line'}</td>
-            <td class="py-2.5"><span class="text-[11px] font-semibold px-2 py-0.5 rounded-full \${n.status === 'connected' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}">\${n.status}</span></td>
-          </tr>
-        \`).join('');
-      } catch (_) {}
     }
 
     function openPairModal() { document.getElementById('pair-modal').classList.remove('hidden'); lucide.createIcons(); }

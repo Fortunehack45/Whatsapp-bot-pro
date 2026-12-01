@@ -1,6 +1,7 @@
 import { proto, WAMessage, WASocket } from "@whiskeysockets/baileys";
 import { MediaCache, DmMessageStore, config } from "@bot/core";
 import { ViewOnceHandler } from "./viewOnceHandler.js";
+import { getCachedRawMessage } from "../client.js";
 
 const HEART_EMOJIS = ["❤️", "❤", "💖", "💕", "💗", "💓", "💘", "😍", "✨", "🔥", "👀", "💾", "📌"];
 const recentReactions = new Map<string, number>();
@@ -86,7 +87,9 @@ export class ReactionHandler {
       if (!cached) {
         const dmMsg = DmMessageStore.get(targetMsgId);
         if (dmMsg?.rawMessage) {
-          const extracted = ViewOnceHandler.extractViewOnce(dmMsg.rawMessage);
+          const extracted =
+            ViewOnceHandler.extractViewOnce(dmMsg.rawMessage) ||
+            ViewOnceHandler.extractQuotedMedia(dmMsg.rawMessage.message);
           if (extracted) {
             cached = {
               id: targetMsgId,
@@ -95,6 +98,31 @@ export class ReactionHandler {
               timestamp: dmMsg.timestamp,
               messagePayload: {
                 key: { id: targetMsgId, remoteJid: dmMsg.chatJid },
+                message: extracted.innerPayload,
+              },
+              mediaType: extracted.mediaType,
+              caption: extracted.caption,
+            };
+            MediaCache.setViewOnce(cached);
+          }
+        }
+      }
+
+      // 3. Fallback: check the 3,000-message raw Signal retry cache (covers group View-Once too!)
+      if (!cached) {
+        const rawMsg = getCachedRawMessage(targetMsgId);
+        if (rawMsg) {
+          const extracted =
+            ViewOnceHandler.extractViewOnce({ key, message: rawMsg } as WAMessage) ||
+            ViewOnceHandler.extractQuotedMedia(rawMsg);
+          if (extracted) {
+            cached = {
+              id: targetMsgId,
+              senderJid: key.participant || key.remoteJid || reactorJid,
+              fromChatJid: key.remoteJid || "",
+              timestamp: Date.now(),
+              messagePayload: {
+                key,
                 message: extracted.innerPayload,
               },
               mediaType: extracted.mediaType,
