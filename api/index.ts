@@ -719,7 +719,7 @@ export default async function handler(
       <div id="setup-progress-label" class="text-[11px] text-gray-500">80% completed</div>
     </div>
 
-    <!-- Bottom Workspace Settings Link (Admin Panel is strictly isolated at /admin, never linked here) -->
+    <!-- Bottom Workspace Settings Link -->
     <div class="px-3 pb-3 pt-1 border-t border-hairline space-y-0.5">
       <button onclick="navigate('settings')" id="nav-settings" class="nav-item">
         <i data-lucide="settings" class="w-4 h-4 text-gray-500"></i>
