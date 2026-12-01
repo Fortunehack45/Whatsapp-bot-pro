@@ -284,20 +284,23 @@ export class WhatsAppClient {
    */
   public async resetAndRelinkSession(): Promise<void> {
     console.log("[WhatsApp] 🔄 Resetting WhatsApp companion session for fresh Android Companion pairing...");
-    if (this.sock) {
+    const oldSock = this.sock;
+    this.sock = null;
+    if (oldSock) {
       try {
-        await this.sock.logout().catch(() => {});
+        oldSock.ev.removeAllListeners("connection.update");
+        oldSock.ev.removeAllListeners("creds.update");
+        oldSock.ev.removeAllListeners("messages.upsert");
+        oldSock.ev.removeAllListeners("messages.reaction");
+        oldSock.ev.removeAllListeners("messages.update");
+        oldSock.ev.removeAllListeners("messaging-history.set");
       } catch (_) {}
       try {
-        this.sock.ev.removeAllListeners("connection.update");
-        this.sock.ev.removeAllListeners("creds.update");
-        this.sock.ev.removeAllListeners("messages.upsert");
-        this.sock.ev.removeAllListeners("messages.reaction");
-        this.sock.ev.removeAllListeners("messages.update");
-        this.sock.ev.removeAllListeners("messaging-history.set");
-        this.sock.ws?.close();
+        await oldSock.logout().catch(() => {});
       } catch (_) {}
-      this.sock = null;
+      try {
+        oldSock.ws?.close();
+      } catch (_) {}
     }
 
     this.connectionStatus = "disconnected";
@@ -333,6 +336,13 @@ export class WhatsAppClient {
       );
     }
 
+    // Prevent accidental 401 logout if the session is already authenticated
+    if (this.connectionStatus === "connected" && this.sock?.authState.creds.me?.id) {
+      throw new Error(
+        "WhatsApp is already connected! Click 'Re-Link as Android Companion' first if you want to pair a new session."
+      );
+    }
+
     // If socket is disconnected or not initialized, start it and wait
     if (!this.sock || this.connectionStatus === "disconnected") {
       console.log(`[WhatsApp] Socket not connected. Initializing for +${cleanNumber}...`);
@@ -342,6 +352,10 @@ export class WhatsAppClient {
 
     if (!this.sock) {
       throw new Error("Unable to establish WhatsApp socket connection. Please try again.");
+    }
+
+    if (this.connectionStatus === "connected" && this.sock.authState.creds.me?.id) {
+      throw new Error("WhatsApp is already connected.");
     }
 
     try {
@@ -531,13 +545,23 @@ export class WhatsAppClient {
           }
         }
 
-        // If pairing phone number was set in .env and not registered yet
-        if (!this.sock?.authState.creds.registered && config.waPhoneNumber && !this.latestPairingCode) {
+        // Auto-request pairing code ONLY on fresh unlinked QR (never when already authenticated!)
+        if (
+          qr &&
+          !this.sock?.authState.creds.registered &&
+          !this.sock?.authState.creds.me?.id &&
+          this.connectionStatus !== "connected" &&
+          config.waAuthMethod === "pairing" &&
+          config.waPhoneNumber &&
+          !this.latestPairingCode
+        ) {
           setTimeout(async () => {
             try {
-              await this.requestPairingCode(config.waPhoneNumber);
+              if (this.connectionStatus !== "connected" && !this.sock?.authState.creds.me?.id) {
+                await this.requestPairingCode(config.waPhoneNumber);
+              }
             } catch (_) {}
-          }, 3000);
+          }, 2500);
         }
 
         if (connection === "close") {

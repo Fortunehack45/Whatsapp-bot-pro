@@ -907,9 +907,11 @@ export class MessageHandler {
       }
     } catch (error: any) {
       console.error(`[WhatsApp Error in command ${command}]:`, error.message);
-      await sock.sendMessage(chatJid, {
-        text: `❌ Error executing command: ${error.message}`,
-      }, { quoted: msg });
+      try {
+        await sock.sendMessage(chatJid, {
+          text: `❌ Error executing command: ${error.message}`,
+        }, { quoted: msg });
+      } catch (_) {}
     }
   }
 }
