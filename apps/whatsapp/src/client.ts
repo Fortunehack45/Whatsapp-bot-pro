@@ -242,6 +242,9 @@ export class WhatsAppClient {
   private authDir = path.join(DATA_ROOT, "baileys_auth");
   private sendQueue: Promise<any> = Promise.resolve();
   private shuttingDown = false;
+  private socketReadyResolvers: Array<() => void> = [];
+  private isSocketReadyForPairing = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
 
   public connectionStatus: "disconnected" | "connecting" | "connected" =
     "disconnected";
@@ -251,6 +254,47 @@ export class WhatsAppClient {
   public latestPairingCode: string | null = null;
   public latestSessionBase64: string | null = null;
   public pairedProfile: "android" | "chrome" | "legacy-chrome" = "android";
+  public lastDisconnectCode: number | null = null;
+  public lastDisconnectReason: string | null = null;
+
+  private notifySocketReady() {
+    this.isSocketReadyForPairing = true;
+    const resolvers = this.socketReadyResolvers.splice(0);
+    for (const resolve of resolvers) {
+      resolve();
+    }
+  }
+
+  private waitForSocketReady(timeoutMs = 12000): Promise<void> {
+    if (this.isSocketReadyForPairing) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const idx = this.socketReadyResolvers.indexOf(onReady);
+        if (idx !== -1) this.socketReadyResolvers.splice(idx, 1);
+        resolve();
+      }, timeoutMs);
+      const onReady = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.socketReadyResolvers.push(onReady);
+    });
+  }
+
+  private clearStaleUnregisteredAuth() {
+    try {
+      const credsPath = path.join(this.authDir, "creds.json");
+      if (!fs.existsSync(credsPath)) return;
+      const raw = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+      // Only clear if NEITHER registered NOR account exists (leaves completed QR pair-success intact for 515 restart,
+      // while removing poisoned half-paired creds.me left by expired requestPairingCode attempts).
+      if (!raw?.registered && !raw?.account) {
+        console.log("[WhatsApp] Clearing incomplete/expired unregistered auth state for a clean handshake...");
+        fs.rmSync(this.authDir, { recursive: true, force: true });
+        fs.mkdirSync(this.authDir, { recursive: true });
+      }
+    } catch (_) {}
+  }
 
   private refreshSessionBase64() {
     try {
@@ -263,6 +307,10 @@ export class WhatsAppClient {
 
   public async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     const oldSock = this.sock;
     this.sock = null;
     if (oldSock) {
@@ -311,11 +359,14 @@ export class WhatsAppClient {
 
   /**
    * Reset ONLY the WhatsApp companion auth state (preserving Firebase DB, saved View-Once,
-   * PFPs, deleted messages, and user accounts) and restart in Android Companion mode so
-   * WhatsApp delivers full View-Once media keys.
+   * PFPs, deleted messages, and user accounts) and restart cleanly for fresh pairing.
    */
   public async resetAndRelinkSession(): Promise<void> {
-    console.log("[WhatsApp] 🔄 Resetting WhatsApp companion session for fresh Android Companion pairing...");
+    console.log("[WhatsApp] 🔄 Resetting WhatsApp companion session for fresh pairing...");
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     const oldSock = this.sock;
     this.sock = null;
     if (oldSock) {
@@ -341,6 +392,9 @@ export class WhatsAppClient {
     this.latestQrDataUrl = null;
     this.latestPairingCode = null;
     this.latestSessionBase64 = null;
+    this.lastDisconnectCode = null;
+    this.lastDisconnectReason = null;
+    this.isSocketReadyForPairing = false;
 
     try {
       if (fs.existsSync(this.authDir)) {
@@ -358,7 +412,8 @@ export class WhatsAppClient {
   }
 
   /**
-   * Request an 8-digit pairing code for the given phone number
+   * Request a fresh 8-digit pairing code for the given phone number.
+   * Always starts from a clean unregistered socket so WhatsApp never rejects stale/expired handshakes.
    */
   public async requestPairingCode(phoneNumber: string): Promise<string> {
     const cleanNumber = phoneNumber.replace(/\D/g, "");
@@ -369,24 +424,33 @@ export class WhatsAppClient {
     }
 
     // Prevent accidental 401 logout if the session is already authenticated
-    if (this.connectionStatus === "connected" && this.sock?.authState.creds.me?.id) {
+    if (this.connectionStatus === "connected" && this.sock?.authState.creds.registered) {
       throw new Error(
-        "WhatsApp is already connected! Click 'Re-Link as Android Companion' first if you want to pair a new session."
+        "WhatsApp is already connected! Click 'Re-Link' first if you want to pair a new session."
       );
     }
 
-    // If socket is disconnected or not initialized, start it and wait
-    if (!this.sock || this.connectionStatus === "disconnected") {
-      console.log(`[WhatsApp] Socket not connected. Initializing for +${cleanNumber}...`);
-      await this.start();
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+    // Always start a clean unregistered socket before requesting a pairing code.
+    // Reusing an old socket that already timed out or already called requestPairingCode() causes
+    // WhatsApp to reject the code with "Couldn't link device".
+    console.log(`[WhatsApp] Initializing fresh socket for pairing +${cleanNumber}...`);
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    this.latestPairingCode = null;
+    this.latestQr = null;
+    this.latestQrDataUrl = null;
+    this.clearStaleUnregisteredAuth();
+
+    await this.start({ skipSessionEnvRestore: true });
+    await this.waitForSocketReady(12000);
 
     if (!this.sock) {
       throw new Error("Unable to establish WhatsApp socket connection. Please try again.");
     }
 
-    if (this.connectionStatus === "connected" && this.sock.authState.creds.me?.id) {
+    if (this.connectionStatus === "connected" && this.sock.authState.creds.registered) {
       throw new Error("WhatsApp is already connected.");
     }
 
@@ -409,19 +473,26 @@ export class WhatsAppClient {
       return formatted;
     } catch (err: any) {
       console.error(`[WhatsApp] Pairing Code Error for +${cleanNumber}:`, err.message);
+      this.lastDisconnectReason = err?.message || "Pairing code request failed";
       if (err.message?.includes("Connection Closed")) {
-        await this.start();
+        await this.start({ skipSessionEnvRestore: true });
         throw new Error(
-          "Connection refreshed. Please click 'Generate 8-Digit Pairing Code' again."
+          "Connection refreshed. Please click 'Get Code' again."
         );
       }
       throw err;
     }
   }
 
-  public async start() {
+  public async start(options?: { skipSessionEnvRestore?: boolean }) {
     try {
       WhatsAppClient.instance = this;
+      this.shuttingDown = false;
+      this.isSocketReadyForPairing = false;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
       loadPersistentCaches();
 
       // Clean up previous socket and listeners to avoid multi-socket connection leaks
@@ -442,14 +513,22 @@ export class WhatsAppClient {
         fs.mkdirSync(this.authDir, { recursive: true });
       }
 
-      // Restore credentials from environment variable if present (useful for Vercel/Cloud deployments)
+      // Clean up any leftover unregistered creds from a previous expired pairing attempt
+      this.clearStaleUnregisteredAuth();
+
+      // Restore credentials from environment variable if present (useful for Vercel/Render Free tier)
       const sessionEnv = process.env.WA_SESSION_DATA || process.env.SESSION_ID;
       const credsPath = path.join(this.authDir, "creds.json");
-      if (sessionEnv && !fs.existsSync(credsPath)) {
+      if (!options?.skipSessionEnvRestore && sessionEnv && !fs.existsSync(credsPath)) {
         try {
           const jsonStr = Buffer.from(sessionEnv.trim(), "base64").toString("utf8");
-          fs.writeFileSync(credsPath, jsonStr);
-          console.log("✅ [WhatsApp] Successfully restored credentials from WA_SESSION_DATA environment variable!");
+          const parsed = JSON.parse(jsonStr);
+          if (parsed?.registered || parsed?.account) {
+            fs.writeFileSync(credsPath, jsonStr);
+            console.log("✅ [WhatsApp] Successfully restored credentials from WA_SESSION_DATA environment variable!");
+          } else {
+            console.warn("[WhatsApp] Ignored unregistered WA_SESSION_DATA (pair first, then copy WA_SESSION_DATA).");
+          }
         } catch (e: any) {
           console.warn("[WhatsApp] Could not restore from WA_SESSION_DATA:", e.message);
         }
@@ -460,11 +539,9 @@ export class WhatsAppClient {
 
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
 
-      // Cache existing session base64 if creds exist
-      if (fs.existsSync(credsPath)) {
-        try {
-          this.latestSessionBase64 = Buffer.from(fs.readFileSync(credsPath, "utf8")).toString("base64");
-        } catch (_) {}
+      // Cache existing session base64 if creds exist and are registered
+      if (fs.existsSync(credsPath) && state.creds.registered) {
+        this.refreshSessionBase64();
       }
 
       let version: [number, number, number] | undefined;
@@ -540,7 +617,9 @@ export class WhatsAppClient {
       // Handle credentials update and keep latestSessionBase64 fresh for Dashboard export
       this.sock.ev.on("creds.update", async () => {
         await saveCreds();
-        this.refreshSessionBase64();
+        if (this.sock?.authState.creds.registered) {
+          this.refreshSessionBase64();
+        }
       });
 
       // Learn LID <-> Phone JID mappings from contacts so 1-on-1 replies stay on consistent @s.whatsapp.net Signal sessions
@@ -561,6 +640,7 @@ export class WhatsAppClient {
 
         if (qr) {
           this.latestQr = qr;
+          this.notifySocketReady();
           try {
             fs.writeFileSync(this.getProfileMarkerPath(), browserConfig.profile);
             this.pairedProfile = browserConfig.profile;
@@ -580,34 +660,25 @@ export class WhatsAppClient {
           }
         }
 
-        // Auto-request pairing code ONLY on fresh unlinked QR (never when already authenticated!)
-        if (
-          qr &&
-          !this.sock?.authState.creds.registered &&
-          !this.sock?.authState.creds.me?.id &&
-          this.connectionStatus !== "connected" &&
-          config.waAuthMethod === "pairing" &&
-          config.waPhoneNumber &&
-          !this.latestPairingCode
-        ) {
-          setTimeout(async () => {
-            try {
-              if (this.connectionStatus !== "connected" && !this.sock?.authState.creds.me?.id) {
-                await this.requestPairingCode(config.waPhoneNumber);
-              }
-            } catch (_) {}
-          }, 2500);
-        }
-
         if (connection === "close") {
           this.connectionStatus = "disconnected";
           this.activeUser = null;
-          const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-          const shouldReconnect =
-            !this.shuttingDown && !isServerless && statusCode !== DisconnectReason.loggedOut;
+          this.isSocketReadyForPairing = false;
+          this.latestQr = null;
+          this.latestQrDataUrl = null;
+          this.latestPairingCode = null;
+
+          const errBoom = lastDisconnect?.error as Boom | undefined;
+          const statusCode = errBoom?.output?.statusCode;
+          this.lastDisconnectCode = statusCode ?? null;
+          this.lastDisconnectReason = errBoom?.message || null;
+
+          const isRestartRequired = statusCode === DisconnectReason.restartRequired; // 515 (normal right after pairing!)
+          const isLoggedOut = statusCode === DisconnectReason.loggedOut; // 401
+          const shouldReconnect = !this.shuttingDown && !isServerless && !isLoggedOut;
 
           console.log(
-            `[WhatsApp] Connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`
+            `[WhatsApp] Connection closed (code: ${statusCode}, reason: ${this.lastDisconnectReason || "unknown"}). Reconnecting: ${shouldReconnect}`
           );
 
           if (this.shuttingDown || isServerless) {
@@ -615,20 +686,22 @@ export class WhatsAppClient {
           }
 
           if (shouldReconnect) {
-            setTimeout(() => {
+            // Fast 1s reconnect on 515 (post-pairing handshake), 3s on general drops
+            const delayMs = isRestartRequired ? 1000 : 3000;
+            this.reconnectTimer = setTimeout(() => {
               if (this.shuttingDown) return;
               this.start().catch((err) => {
                 console.warn("[WhatsApp] Reconnect retry error:", err?.message || err);
               });
-            }, 3000);
+            }, delayMs);
           } else {
-            console.log("[WhatsApp] Logged out. Resetting session credentials.");
+            console.log("[WhatsApp] Logged out (401). Resetting session credentials.");
             try {
               fs.rmSync(this.authDir, { recursive: true, force: true });
             } catch (_) {}
-            setTimeout(() => {
+            this.reconnectTimer = setTimeout(() => {
               if (this.shuttingDown) return;
-              this.start().catch((err) => {
+              this.start({ skipSessionEnvRestore: true }).catch((err) => {
                 console.warn("[WhatsApp] Reconnect after logout retry error:", err?.message || err);
               });
             }, 3000);
@@ -638,6 +711,8 @@ export class WhatsAppClient {
           this.latestQr = null;
           this.latestQrDataUrl = null;
           this.latestPairingCode = null;
+          this.lastDisconnectCode = null;
+          this.lastDisconnectReason = null;
           this.activeUser = this.sock?.user || null;
           this.refreshSessionBase64();
           // Anchor boot cutoff so any queued offline messages from before reconnect never re-run

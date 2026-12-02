@@ -206,6 +206,8 @@ export default async function handler(
         backendProxyActive,
         whatsappPersistentSupport: !isServerless || backendProxyActive,
         whatsappStatus: wa.connectionStatus,
+        whatsappLastDisconnectCode: wa.lastDisconnectCode,
+        whatsappLastDisconnectReason: wa.lastDisconnectReason,
         telegramConfigured: Boolean(config.telegramToken),
         aiProvider: config.aiProvider,
         antiDeleteDm: config.waAntiDeleteDm,
@@ -231,6 +233,9 @@ export default async function handler(
         viewOnceStubCount: wa.viewOnceStubCount,
         qrDataUrl: wa.latestQrDataUrl,
         latestPairingCode: wa.latestPairingCode,
+        defaultPhoneNumber: config.waPhoneNumber || "",
+        lastDisconnectCode: wa.lastDisconnectCode,
+        lastDisconnectReason: wa.lastDisconnectReason,
         sessionBase64: wa.latestSessionBase64,
         deploymentPlatform,
         isServerless,
@@ -1943,6 +1948,12 @@ export default async function handler(
           if (sw) sw.classList.toggle('on', Boolean(latestConfig[k]));
         });
 
+        // Pre-fill phone input from WA_PHONE_NUMBER env var if user hasn't typed anything yet
+        const phoneInputEl = document.getElementById('phone-input');
+        if (phoneInputEl && !phoneInputEl.value && data.defaultPhoneNumber) {
+          phoneInputEl.value = data.defaultPhoneNumber;
+        }
+
         // QR & Pairing
         if (data.qrDataUrl) {
           document.getElementById('qr-container').innerHTML = \`
@@ -1953,6 +1964,8 @@ export default async function handler(
         if (data.latestPairingCode) {
           document.getElementById('display-pairing-code').textContent = data.latestPairingCode;
           document.getElementById('pairing-code-box').classList.remove('hidden');
+        } else {
+          document.getElementById('pairing-code-box')?.classList.add('hidden');
         }
 
         // Show View-Once Android Companion upgrade banner if session was paired as legacy Chrome Web or stubs were seen
