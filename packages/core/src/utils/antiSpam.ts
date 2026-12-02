@@ -1,9 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
-
-const isServerless =
-  process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+import { getDataDir } from "../config/index.js";
 
 export class AntiSpamEngine {
   private static processedMessageIds = new Map<string, number>();
@@ -15,9 +12,7 @@ export class AntiSpamEngine {
   private static readonly RATE_LIMIT_WINDOW_MS = 10_000; // 10 seconds
   private static readonly RATE_LIMIT_MAX_COMMANDS = 6; // Max 6 commands per 10s per chat
 
-  private static readonly STORE_PATH = isServerless
-    ? path.join(os.tmpdir(), "omni_bot_auth", "processed_messages.json")
-    : path.resolve(process.cwd(), "auth/processed_messages.json");
+  private static readonly STORE_PATH = path.join(getDataDir(), "processed_messages.json");
 
   // Timestamp when this bot process started — any command sent before boot is ignored on reconnect
   private static bootTimeMs = Date.now();

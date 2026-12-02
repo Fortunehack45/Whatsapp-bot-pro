@@ -12,3 +12,7 @@ temp/
 *.mp3
 .DS_Store
 .screenrove/
+api/*.js
+api/*.d.ts
+api/*.map
+.vercel/

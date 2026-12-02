@@ -1,11 +1,20 @@
 services:
   - type: web
     name: omni-media-bot
-    env: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Starter plan supports 24/7 uptime + persistent disk for WhatsApp credentials.
+    # For $0 testing on Render Free tier: change plan to "free", remove the "disk:" block below,
+    # and set WA_SESSION_DATA + FIREBASE_DATABASE_URL in the Render Dashboard.
     plan: starter
-    buildCommand: npm install && npm run build
-    startCommand: npm run start:all
+    healthCheckPath: /api/health
     envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: DATA_DIR
+        value: /app/auth
       - key: BOT_NAME
         value: OmniBot
       - key: BOT_PREFIX
@@ -14,19 +23,29 @@ services:
         value: pairing
       - key: WA_AUTO_VIEW_STATUS
         value: "true"
+      - key: WA_AUTO_SAVE_VIEW_ONCE
+        value: "true"
       - key: WA_ANTI_DELETE_DM
         value: "true"
       - key: AI_PROVIDER
         value: openrouter
       - key: AI_MODEL
         value: "x-ai/grok-2-1212"
+      - key: ADMIN_PANEL_SECRET
+        generateValue: true
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: WA_PHONE_NUMBER
         sync: false
       - key: WA_OWNER_NUMBER
         sync: false
+      - key: WA_SESSION_DATA
+        sync: false
       - key: AI_API_KEY
+        sync: false
+      - key: FIREBASE_DATABASE_URL
+        sync: false
+      - key: FIREBASE_AUTH_SECRET
         sync: false
     disk:
       name: bot-session-data

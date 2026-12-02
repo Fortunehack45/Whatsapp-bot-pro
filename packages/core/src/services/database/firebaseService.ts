@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import crypto from "node:crypto";
 import axios from "axios";
+import { getDataDir, isServerlessRuntime } from "../../config/index.js";
 
 export interface UserRecord {
   uid: string;
@@ -112,11 +112,7 @@ function sanitizeUser(user: UserRecord): PublicUserRecord {
 }
 
 export class FirebaseBotService {
-  private static readonly isServerless =
-    process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
-  private static readonly LOCAL_DB_PATH = FirebaseBotService.isServerless
-    ? path.join(os.tmpdir(), "omni_bot_auth", "firebase_local_db.json")
-    : path.resolve(process.cwd(), "auth/firebase_local_db.json");
+  private static readonly LOCAL_DB_PATH = path.join(getDataDir(), "firebase_local_db.json");
 
   private static db: BotDatabaseSchema = {
     users: {},
@@ -130,6 +126,9 @@ export class FirebaseBotService {
   };
 
   private static initialized = false;
+  private static initialHydratePromise: Promise<void> | null = null;
+  private static pendingPushPromise: Promise<void> | null = null;
+  private static lastCloudHydrateAt = 0;
 
   private static getFirebaseDbUrl(): string {
     return (process.env.FIREBASE_DATABASE_URL || "").replace(/\/+$/, "");
@@ -189,9 +188,35 @@ export class FirebaseBotService {
       this.persist();
     }
 
-    // Background hydrate from Firebase Realtime Database if configured
+    // Hydrate from Firebase Realtime Database if configured
     if (this.isCloudSynced()) {
-      this.pullFromCloud().catch(() => {});
+      this.initialHydratePromise = this.pullFromCloud().catch(() => {});
+    }
+  }
+
+  /**
+   * Ensure Firebase cloud state has been hydrated (essential on Vercel/Serverless cold starts)
+   */
+  public static async ensureReady(): Promise<void> {
+    this.init();
+    if (!this.isCloudSynced()) return;
+    if (this.initialHydratePromise) {
+      await this.initialHydratePromise;
+      this.initialHydratePromise = null;
+      return;
+    }
+    // On serverless warm invocations, refresh cloud state if older than 10s
+    if (isServerlessRuntime() && Date.now() - this.lastCloudHydrateAt > 10_000) {
+      await this.pullFromCloud();
+    }
+  }
+
+  /**
+   * Wait for any in-flight Firebase cloud write to complete (essential before serverless responses end)
+   */
+  public static async flushToCloud(): Promise<void> {
+    if (this.pendingPushPromise) {
+      await this.pendingPushPromise;
     }
   }
 
@@ -203,6 +228,7 @@ export class FirebaseBotService {
         `${baseUrl}/omnibot_db.json${this.getFirebaseAuthParam()}`,
         { timeout: 8000 }
       );
+      this.lastCloudHydrateAt = Date.now();
       if (res.data && typeof res.data === "object") {
         this.db = {
           users: { ...this.db.users, ...(res.data.users || {}) },
@@ -258,7 +284,11 @@ export class FirebaseBotService {
   private static persist() {
     this.persistLocalOnly();
     if (this.isCloudSynced()) {
-      this.pushToCloud().catch(() => {});
+      this.pendingPushPromise = this.pushToCloud()
+        .catch(() => {})
+        .finally(() => {
+          this.pendingPushPromise = null;
+        });
     }
   }
 

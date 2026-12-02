@@ -1,9 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import crypto from "node:crypto";
-import { config, SystemInfo, FirebaseBotService } from "@bot/core";
-import { createTelegramBot } from "../apps/telegram/dist/bot.js";
+import {
+  config,
+  SystemInfo,
+  FirebaseBotService,
+  getDeploymentPlatform,
+  isServerlessRuntime,
+} from "@bot/core";
+import { createTelegramBot } from "@bot/telegram/bot";
 import { webhookCallback } from "grammy";
-import { WhatsAppClient } from "../apps/whatsapp/dist/client.js";
+import { WhatsAppClient } from "@bot/whatsapp/client";
 
 const ADMIN_TOKEN_SECRET =
   process.env.ADMIN_PANEL_SECRET ||
@@ -26,20 +32,28 @@ function verifyAdminToken(authHeader?: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-let tgWebhookHandler: any = null;
-
-if (config.telegramToken) {
-  try {
-    const bot = createTelegramBot();
-    if (bot) {
-      tgWebhookHandler = webhookCallback(bot, "http");
-    }
-  } catch (err) {
-    console.error("[Vercel Webhook] Bot init error:", err);
-  }
-}
-
+/**
+ * Parse JSON request body safely on BOTH Vercel Serverless (where req.body may already be parsed)
+ * and standalone Node.js HTTP servers (Render, Railway, Fly.io, Docker, VPS).
+ */
 function parseJsonBody(req: IncomingMessage): Promise<any> {
+  const preParsed = (req as any).body;
+  if (preParsed !== undefined && preParsed !== null) {
+    if (typeof preParsed === "object" && !Buffer.isBuffer(preParsed)) {
+      return Promise.resolve(preParsed);
+    }
+    try {
+      const str = Buffer.isBuffer(preParsed) ? preParsed.toString("utf8") : String(preParsed);
+      return Promise.resolve(str ? JSON.parse(str) : {});
+    } catch (_) {
+      return Promise.resolve({});
+    }
+  }
+
+  if (req.readableEnded) {
+    return Promise.resolve({});
+  }
+
   return new Promise((resolve) => {
     let body = "";
     req.on("data", (chunk) => {
@@ -52,7 +66,101 @@ function parseJsonBody(req: IncomingMessage): Promise<any> {
         resolve({});
       }
     });
+    req.on("error", () => resolve({}));
   });
+}
+
+let tgWebhookHandler: ((req: IncomingMessage, res: ServerResponse) => unknown) | null = null;
+
+if (config.telegramToken) {
+  try {
+    const bot = createTelegramBot();
+    if (bot) {
+      // Universal Node + Vercel webhook adapter (works whether req.body is pre-parsed or streamed)
+      tgWebhookHandler = webhookCallback(bot, (req: IncomingMessage, res: ServerResponse) => {
+        const secretHeader = req.headers["x-telegram-bot-api-secret-token"];
+        return {
+          get update() {
+            return parseJsonBody(req);
+          },
+          header: Array.isArray(secretHeader) ? secretHeader[0] : secretHeader,
+          end: () => {
+            if (!res.writableEnded) res.end();
+          },
+          respond: (json: string) => {
+            if (!res.headersSent) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+            }
+            if (!res.writableEnded) res.end(json);
+          },
+          unauthorized: () => {
+            if (!res.headersSent) {
+              res.writeHead(401, { "Content-Type": "text/plain" });
+            }
+            if (!res.writableEnded) res.end("secret token is wrong");
+          },
+        };
+      });
+    }
+  } catch (err) {
+    console.error("[Webhook] Telegram bot init error:", err);
+  }
+}
+
+/**
+ * Optional hybrid-mode proxy: when BOT_BACKEND_URL is configured (e.g. Dashboard on Vercel
+ * connected to a 24/7 WhatsApp worker on Render/Railway/Fly/VPS), proxy live WhatsApp
+ * endpoints cleanly to the persistent worker.
+ */
+async function proxyToWorker(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathAndQuery: string
+): Promise<boolean> {
+  const backendUrl = config.botBackendUrl;
+  if (!backendUrl || req.headers["x-omni-proxied"] === "1") {
+    return false;
+  }
+
+  try {
+    const method = req.method || "GET";
+    const headers: Record<string, string> = {
+      "x-omni-proxied": "1",
+      Accept: "application/json",
+    };
+    if (req.headers.authorization) {
+      headers.Authorization = req.headers.authorization;
+    }
+
+    let bodyStr: string | undefined;
+    if (method !== "GET" && method !== "HEAD") {
+      const parsedBody = await parseJsonBody(req);
+      bodyStr = JSON.stringify(parsedBody);
+      headers["Content-Type"] = "application/json";
+    }
+
+    const upstream = await fetch(`${backendUrl}${pathAndQuery}`, {
+      method,
+      headers,
+      body: bodyStr,
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    const text = await upstream.text();
+    res.writeHead(upstream.status, {
+      "Content-Type": upstream.headers.get("content-type") || "application/json",
+    });
+    res.end(text);
+    return true;
+  } catch (err: any) {
+    res.writeHead(502, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: `Failed to reach persistent bot worker at BOT_BACKEND_URL: ${err?.message || err}`,
+      })
+    );
+    return true;
+  }
 }
 
 export default async function handler(
@@ -71,9 +179,18 @@ export default async function handler(
   const parsedUrl = new URL(req.url || "/", "http://localhost");
   const url = parsedUrl.pathname;
   const searchParams = parsedUrl.searchParams;
+  const pathAndQuery = `${url}${parsedUrl.search}`;
   const wa = WhatsAppClient.getInstance();
+  const isServerless = isServerlessRuntime();
+  const deploymentPlatform = getDeploymentPlatform();
+  const backendProxyActive = Boolean(config.botBackendUrl);
 
-  FirebaseBotService.init();
+  // Hydrate Firebase cloud state on cold starts before serving API routes
+  if (url.startsWith("/api/")) {
+    await FirebaseBotService.ensureReady();
+  } else {
+    FirebaseBotService.init();
+  }
 
   // 1. Health check endpoint
   if (url === "/api/health" || url === "/health") {
@@ -84,6 +201,10 @@ export default async function handler(
         uptimeSeconds: Math.floor(process.uptime()),
         timestamp: new Date().toISOString(),
         botName: config.botName,
+        deploymentPlatform,
+        isServerless,
+        backendProxyActive,
+        whatsappPersistentSupport: !isServerless || backendProxyActive,
         whatsappStatus: wa.connectionStatus,
         telegramConfigured: Boolean(config.telegramToken),
         aiProvider: config.aiProvider,
@@ -97,6 +218,9 @@ export default async function handler(
 
   // 2. WhatsApp & System Status API
   if (url === "/api/status" && req.method === "GET") {
+    if (backendProxyActive && (await proxyToWorker(req, res, pathAndQuery))) {
+      return;
+    }
     const stats = SystemInfo.getStats();
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(
@@ -108,6 +232,10 @@ export default async function handler(
         qrDataUrl: wa.latestQrDataUrl,
         latestPairingCode: wa.latestPairingCode,
         sessionBase64: wa.latestSessionBase64,
+        deploymentPlatform,
+        isServerless,
+        backendProxyActive,
+        whatsappPersistentSupport: !isServerless || backendProxyActive,
         telegramConfigured: Boolean(config.telegramToken),
         firebaseMode: FirebaseBotService.isCloudSynced() ? "firebase-cloud" : "local-json",
         stats,
@@ -126,6 +254,9 @@ export default async function handler(
 
   // 3. Automations live toggle API
   if (url === "/api/config/automations" && req.method === "PUT") {
+    if (backendProxyActive && (await proxyToWorker(req, res, pathAndQuery))) {
+      return;
+    }
     try {
       const body = await parseJsonBody(req);
       if (typeof body.antiDeleteDm === "boolean") {
@@ -156,6 +287,9 @@ export default async function handler(
 
   // 4. WhatsApp Pairing Code API
   if (url === "/api/pair" && req.method === "POST") {
+    if (backendProxyActive && (await proxyToWorker(req, res, pathAndQuery))) {
+      return;
+    }
     try {
       const body = await parseJsonBody(req);
       const phone = (body.phoneNumber || config.waPhoneNumber || "").replace(/\D/g, "");
@@ -177,6 +311,9 @@ export default async function handler(
           success: true,
           pairingCode: code,
           phoneNumber: phone,
+          serverlessNotice: isServerless
+            ? "Paired on Vercel Serverless. For 24/7 uninterrupted WhatsApp WebSocket listening, deploy the worker on Render/Railway/Fly/VPS (and optionally link it via BOT_BACKEND_URL)."
+            : undefined,
           instructions:
             "Open WhatsApp > Settings > Linked Devices > Link with phone number instead > Enter this code.",
         })
@@ -195,6 +332,9 @@ export default async function handler(
 
   // 4b. Re-Link WhatsApp Session as Android Companion (enables full View-Once media decryption)
   if (url === "/api/whatsapp/relink" && req.method === "POST") {
+    if (backendProxyActive && (await proxyToWorker(req, res, pathAndQuery))) {
+      return;
+    }
     try {
       await wa.resetAndRelinkSession();
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -239,6 +379,7 @@ export default async function handler(
         password: body.password || "",
         displayName: body.displayName || "",
       });
+      await FirebaseBotService.flushToCloud();
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ success: true, user }));
     } catch (err: any) {
@@ -276,6 +417,7 @@ export default async function handler(
         status: wa.connectionStatus,
         sessionBase64: wa.latestSessionBase64 || undefined,
       });
+      await FirebaseBotService.flushToCloud();
     }
 
     const updatedNumbers = FirebaseBotService.getUserNumbers(userId);
@@ -300,6 +442,7 @@ export default async function handler(
         label,
         status: "connecting",
       });
+      await FirebaseBotService.flushToCloud();
 
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ success: true, number: linked }));
@@ -327,6 +470,7 @@ export default async function handler(
       } else {
         FirebaseBotService.updateGlobalDisabledCommands(phone, disabledCommands);
       }
+      await FirebaseBotService.flushToCloud();
 
       const updated = FirebaseBotService.getNumber(phone);
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -1135,6 +1279,9 @@ export default async function handler(
 
       <!-- Pairing & QR Card -->
       <div class="card p-6 space-y-5">
+        <div id="serverless-mode-banner" class="hidden p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-[12.5px] text-amber-900">
+          <strong>Serverless Hosting Mode (Vercel):</strong> The Web Dashboard, Telegram Webhook (<code class="font-mono">/api/telegram</code>), and Firebase Cloud Sync run natively here. Because serverless functions freeze after each HTTP request, deploy the 24/7 WhatsApp worker on <strong>Render, Railway, Fly.io, Koyeb, or Docker/VPS</strong> and optionally set <code class="font-mono">BOT_BACKEND_URL</code> in Vercel to manage it directly from this dashboard.
+        </div>
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 class="text-[15px] font-semibold text-gray-900">Connect WhatsApp Session</h3>
@@ -1163,9 +1310,9 @@ export default async function handler(
 
             <div class="pt-3 border-t border-hairline">
               <button onclick="copySessionData()" class="text-[12.5px] font-semibold text-violetBrand-600 hover:underline flex items-center gap-1.5">
-                <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copy WA_SESSION_DATA for Vercel Deployment
+                <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copy WA_SESSION_DATA for Cloud Deployment
               </button>
-              <p class="text-[11.5px] text-gray-500 mt-1">Paste into Vercel Environment Variables as <code class="font-mono">WA_SESSION_DATA</code> to preserve your login across deploys.</p>
+              <p class="text-[11.5px] text-gray-500 mt-1">Paste into Render, Railway, Fly.io, Vercel, or VPS Environment Variables as <code class="font-mono">WA_SESSION_DATA</code> to preserve your login across deploys.</p>
             </div>
           </div>
 
@@ -1811,6 +1958,9 @@ export default async function handler(
         // Show View-Once Android Companion upgrade banner if session was paired as legacy Chrome Web or stubs were seen
         const needsAndroidRelink = data.status === 'connected' && (data.pairedProfile === 'legacy-chrome' || data.pairedProfile === 'chrome' || (data.viewOnceStubCount || 0) > 0);
         document.getElementById('viewonce-companion-banner')?.classList.toggle('hidden', !needsAndroidRelink);
+
+        // Show serverless hosting notice if running standalone on Vercel without a linked 24/7 BOT_BACKEND_URL worker
+        document.getElementById('serverless-mode-banner')?.classList.toggle('hidden', !(data.isServerless && !data.backendProxyActive));
 
         // Show bottom bar ONLY if WhatsApp is disconnected (never show fake demo notice)
         document.getElementById('floating-notice-bar')?.classList.toggle('hidden', data.status === 'connected');

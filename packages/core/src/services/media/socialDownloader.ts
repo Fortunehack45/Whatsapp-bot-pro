@@ -7,6 +7,16 @@ import ffmpegPath from "ffmpeg-static";
 
 const execFileAsync = promisify(execFile);
 const ffmpegBinary: string | null = (typeof ffmpegPath === "string" ? ffmpegPath : (ffmpegPath as any)?.default || null);
+const ytdlpBinary = (process.env.YTDLP_PATH || "yt-dlp").trim();
+
+function formatYtDlpError(error: any): Error {
+  if (error?.code === "ENOENT") {
+    return new Error(
+      "yt-dlp is not installed on this host. Deploy using the included Dockerfile (Render, Railway, Fly.io, VPS) or install yt-dlp and set YTDLP_PATH."
+    );
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
 
 export interface MediaDownloadResult {
   title: string;
@@ -40,11 +50,12 @@ export class SocialDownloader {
       args.push("--extractor-args", "youtube:player_client=android,web");
       args.push(urlOrQuery);
 
-      const { stdout } = await execFileAsync("yt-dlp", args, { timeout: 30000 });
+      const { stdout } = await execFileAsync(ytdlpBinary, args, { timeout: 30000 });
       return JSON.parse(stdout);
     } catch (error: any) {
-      console.error("[SocialDownloader] getInfo error:", error.message);
-      throw new Error(`Failed to fetch media metadata: ${error.message}`);
+      const formatted = formatYtDlpError(error);
+      console.error("[SocialDownloader] getInfo error:", formatted.message);
+      throw new Error(`Failed to fetch media metadata: ${formatted.message}`);
     }
   }
 
@@ -92,7 +103,7 @@ export class SocialDownloader {
         target
       );
 
-      await execFileAsync("yt-dlp", args, { timeout: 120000 });
+      await execFileAsync(ytdlpBinary, args, { timeout: 120000 });
 
       // Find the created file
       const expectedFile = path.join(this.TEMP_DIR, `vid_${timestamp}.mp4`);
@@ -170,8 +181,9 @@ export class SocialDownloader {
         isAudio: false,
       };
     } catch (error: any) {
-      console.error("[SocialDownloader] downloadVideo error:", error.message);
-      throw error;
+      const formatted = formatYtDlpError(error);
+      console.error("[SocialDownloader] downloadVideo error:", formatted.message);
+      throw formatted;
     }
   }
 
@@ -213,7 +225,7 @@ export class SocialDownloader {
         target,
       ];
 
-      await execFileAsync("yt-dlp", dlArgs, { timeout: 120000 });
+      await execFileAsync(ytdlpBinary, dlArgs, { timeout: 120000 });
 
       const files = fs.readdirSync(this.TEMP_DIR);
       const rawMatch = files.find((f) => f.startsWith(`aud_${timestamp}_raw`));
@@ -277,8 +289,9 @@ export class SocialDownloader {
         isAudio: true,
       };
     } catch (error: any) {
-      console.error("[SocialDownloader] downloadAudio error:", error.message);
-      throw error;
+      const formatted = formatYtDlpError(error);
+      console.error("[SocialDownloader] downloadAudio error:", formatted.message);
+      throw formatted;
     }
   }
 

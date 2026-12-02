@@ -208,31 +208,74 @@ Open **`http://localhost:3000`** in your browser to view your live dashboard and
 
 ---
 
-## 🌐 Cloud Deployment (24/7 Zero-Downtime)
+## 🌐 Cloud Deployment (Vercel, Render, Railway, Fly.io, Docker & More)
 
-### Deploy on Vercel
+Choose the hosting setup that fits your workflow:
+
+| Platform | Blueprint / Config | 24/7 WhatsApp WebSocket | Telegram Bot | Dashboard + API | Persistent Storage |
+|---|---|---|---|---|---|
+| **Render** | [`render.yaml`](./render.yaml) + [`Dockerfile`](./Dockerfile) | ✅ Full 24/7 | ✅ Polling / Webhook | ✅ Built-in | ✅ Persistent Disk (`/app/auth`) or `WA_SESSION_DATA` |
+| **Railway** | [`railway.json`](./railway.json) + [`Dockerfile`](./Dockerfile) | ✅ Full 24/7 | ✅ Polling / Webhook | ✅ Built-in | ✅ Railway Volume (`/app/auth`) |
+| **Fly.io** | [`fly.toml`](./fly.toml) + [`Dockerfile`](./Dockerfile) | ✅ Full 24/7 | ✅ Polling / Webhook | ✅ Built-in | ✅ Fly Volume (`/app/auth`) |
+| **Vercel** | [`vercel.json`](./vercel.json) + `api/index.ts` | ⚠️ Hybrid via `BOT_BACKEND_URL`\* | ✅ Native Webhook (`/api/telegram`) | ✅ Built-in | ✅ Firebase Realtime DB + `WA_SESSION_DATA` |
+| **Koyeb / Coolify / CapRover / DO App Platform** | [`Dockerfile`](./Dockerfile) or [`Procfile`](./Procfile) | ✅ Full 24/7 | ✅ Polling / Webhook | ✅ Built-in | ✅ Volume at `DATA_DIR` (`/app/auth`) |
+| **Heroku / Buildpacks** | [`Procfile`](./Procfile) (`npm start`) | ✅ Full 24/7 | ✅ Polling / Webhook | ✅ Built-in | ✅ `WA_SESSION_DATA` + Firebase |
+| **Self-Hosted VPS / Local** | [`docker-compose.yml`](./docker-compose.yml) / [`ecosystem.config.cjs`](./ecosystem.config.cjs) | ✅ Full 24/7 | ✅ Polling / Webhook | ✅ Built-in | ✅ Local `./auth` directory |
+
+> \* **Note on Vercel Serverless & WhatsApp:** Vercel Serverless Functions freeze immediately after responding to an HTTP request, so they cannot hold an always-on Baileys WebSocket connection 24/7 by themselves. On Vercel, the **Web Dashboard**, **Admin Console (`/admin`)**, **Firebase Cloud Sync**, and **Telegram Bot Webhook (`/api/telegram`)** run natively with zero configuration. For 24/7 WhatsApp bot uptime alongside a Vercel dashboard, deploy the worker to **Render, Railway, Fly.io, Koyeb, or a VPS** and set `BOT_BACKEND_URL=https://<your-worker-url>` in your Vercel Environment Variables — Vercel will automatically proxy live WhatsApp status, pairing, and automation controls to your 24/7 worker!
+
+---
+
+### 1. Deploy on Vercel (Dashboard + Telegram Webhook + Hybrid Proxy)
 1. Fork or push this repository to GitHub.
-2. Import the project into [Vercel](https://vercel.com/).
-3. Add your environment variables from `.env`.
-4. Deploy! Your Web Dashboard is immediately live at `https://<your-project>.vercel.app/` with `/api/health` and Telegram webhook at `/api/telegram`.
+2. Import the project into [Vercel](https://vercel.com/) — Vercel automatically detects `vercel.json`, installs dependencies, builds all workspaces (`npm run build`), and deploys `api/index.ts`.
+3. Add your environment variables in **Project Settings → Environment Variables** (e.g., `BOT_NAME`, `AI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `FIREBASE_DATABASE_URL`, `ADMIN_PANEL_SECRET`, and optionally `BOT_BACKEND_URL` pointing to your 24/7 WhatsApp worker).
+4. Deploy! Your Web Dashboard is live at `https://<your-project>.vercel.app/`, health checks at `/api/health`, and Telegram webhook at `/api/telegram`.
+5. *(Optional Telegram Webhook)* Point Telegram to Vercel:
+   ```bash
+   curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook?url=https://<your-project>.vercel.app/api/telegram"
+   ```
 
-### Deploy 24/7 on Railway
-1. Create a new project on [Railway](https://railway.app/).
-2. Select **Deploy from GitHub Repo**.
-3. Railway automatically detects `railway.json` and `Dockerfile`, deploying with **zero-downtime auto-restarts**!
-4. Add a volume mounted to `/app/auth` to persist your WhatsApp credentials across redeployments.
+### 2. Deploy 24/7 on Render
+1. Go to [Render](https://render.com/) → **New → Blueprint** and connect this repository.
+2. Render automatically reads `render.yaml` and builds the included `Dockerfile` (with Node.js 22, `yt-dlp`, `ffmpeg`, `/api/health` health checks, and a 1GB persistent disk mounted at `/app/auth`).
+3. Fill in the secret environment variables (`WA_PHONE_NUMBER`, `WA_OWNER_NUMBER`, `AI_API_KEY`, `TELEGRAM_BOT_TOKEN`, etc.).
+4. Open your Render URL in a browser to link WhatsApp via 8-digit pairing code or QR code!
+   > **Render Free Tier Tip:** To run on Render's `$0` Free plan, change `plan: starter` to `plan: free`, remove the `disk:` block from `render.yaml`, and save your `WA_SESSION_DATA` (copied from the Dashboard after pairing) + `FIREBASE_DATABASE_URL` in Render's Environment Variables so your session survives restarts.
 
-### Deploy 24/7 on Render
-1. Create a **Blueprint Instance** on [Render](https://render.com/).
-2. Point it to this repository — Render automatically provisions the service via `render.yaml` with a 1GB persistent disk for WhatsApp session data.
+### 3. Deploy 24/7 on Railway
+1. Create a new project on [Railway](https://railway.app/) → **Deploy from GitHub Repo**.
+2. Railway automatically detects `railway.json` and `Dockerfile`, builds the production image, and monitors `/api/health`.
+3. Add a **Railway Volume** mounted at `/app/auth` (matching `DATA_DIR=/app/auth`) to persist WhatsApp credentials across redeploys.
 
-### Deploy on Self-Hosted VPS (Docker Compose)
+### 4. Deploy 24/7 on Fly.io
 ```bash
-docker compose up -d
+fly launch --no-deploy
+fly volumes create bot_auth --size 1 --region iad
+fly secrets set AI_API_KEY="your-key" WA_OWNER_NUMBER="2348012345678"
+fly deploy
 ```
-Inspect logs at any time:
+Fly automatically uses `fly.toml` and `Dockerfile` with `min_machines_running = 1` so WhatsApp never sleeps.
+
+### 5. Deploy on Koyeb, Coolify, DigitalOcean App Platform, CapRover, or Heroku
+- **Docker-capable hosts (Koyeb, Coolify, CapRover, DO App Platform, Zeabur):** Point directly to this repo's `Dockerfile`, set health check path to `/api/health`, and optionally mount a persistent volume at `/app/auth` (or any path set via `DATA_DIR`).
+- **Buildpack / Node hosts (Heroku, Render Native Node, Pterodactyl):** Set Build Command to `npm install && npm run build` and Start Command to `npm start` (uses `Procfile` -> `node dist/server.js`).
+
+### 6. Deploy on Self-Hosted VPS (Docker Compose or PM2)
+**With Docker Compose (Recommended — includes `yt-dlp` & `ffmpeg`):**
 ```bash
+cp .env.example .env
+# Edit .env with your keys
+docker compose up -d --build
 docker compose logs -f
+```
+
+**With PM2 (Bare Metal Node 20+):**
+```bash
+npm install
+npm run build
+npx pm2 start ecosystem.config.cjs
+npx pm2 save
 ```
 
 ---

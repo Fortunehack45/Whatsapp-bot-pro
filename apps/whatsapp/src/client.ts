@@ -16,18 +16,22 @@ import qrcode from "qrcode-terminal";
 import QRCode from "qrcode";
 import path from "node:path";
 import fs from "node:fs";
-import { config, DmMessageStore, AntiSpamEngine, FirebaseBotService } from "@bot/core";
-import os from "node:os";
+import {
+  config,
+  DmMessageStore,
+  AntiSpamEngine,
+  FirebaseBotService,
+  getDataDir,
+  isServerlessRuntime,
+} from "@bot/core";
 import { MessageHandler } from "./handlers/messageHandler.js";
 import { ReactionHandler } from "./handlers/reactionHandler.js";
 import { StatusHandler } from "./handlers/statusHandler.js";
 import { AntiDeleteHandler } from "./handlers/antiDeleteHandler.js";
 import { ViewOnceHandler } from "./handlers/viewOnceHandler.js";
 
-const isServerless = process.env.VERCEL === "1" || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
-const DATA_ROOT = isServerless
-  ? path.join(os.tmpdir(), "omni_bot_auth")
-  : path.resolve(process.cwd(), "auth");
+const isServerless = isServerlessRuntime();
+const DATA_ROOT = getDataDir();
 const RETRY_STORE_FILE = path.join(DATA_ROOT, "retry_message_store.json");
 const LID_PN_MAP_FILE = path.join(DATA_ROOT, "lid_pn_map.json");
 
@@ -237,6 +241,7 @@ export class WhatsAppClient {
   public sock: WASocket | null = null;
   private authDir = path.join(DATA_ROOT, "baileys_auth");
   private sendQueue: Promise<any> = Promise.resolve();
+  private shuttingDown = false;
 
   public connectionStatus: "disconnected" | "connecting" | "connected" =
     "disconnected";
@@ -246,6 +251,33 @@ export class WhatsAppClient {
   public latestPairingCode: string | null = null;
   public latestSessionBase64: string | null = null;
   public pairedProfile: "android" | "chrome" | "legacy-chrome" = "android";
+
+  private refreshSessionBase64() {
+    try {
+      const credsPath = path.join(this.authDir, "creds.json");
+      if (fs.existsSync(credsPath)) {
+        this.latestSessionBase64 = Buffer.from(fs.readFileSync(credsPath, "utf8")).toString("base64");
+      }
+    } catch (_) {}
+  }
+
+  public async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    const oldSock = this.sock;
+    this.sock = null;
+    if (oldSock) {
+      try {
+        oldSock.ev.removeAllListeners("connection.update");
+        oldSock.ev.removeAllListeners("creds.update");
+        oldSock.ev.removeAllListeners("messages.upsert");
+        oldSock.ev.removeAllListeners("messages.reaction");
+        oldSock.ev.removeAllListeners("messages.update");
+        oldSock.ev.removeAllListeners("messaging-history.set");
+        oldSock.ws?.close();
+      } catch (_) {}
+    }
+    this.connectionStatus = "disconnected";
+  }
 
   public get viewOnceStubCount(): number {
     return ViewOnceHandler.getStubCount();
@@ -505,8 +537,11 @@ export class WhatsAppClient {
         return task;
       }) as WASocket["sendMessage"];
 
-      // Handle credentials update
-      this.sock.ev.on("creds.update", saveCreds);
+      // Handle credentials update and keep latestSessionBase64 fresh for Dashboard export
+      this.sock.ev.on("creds.update", async () => {
+        await saveCreds();
+        this.refreshSessionBase64();
+      });
 
       // Learn LID <-> Phone JID mappings from contacts so 1-on-1 replies stay on consistent @s.whatsapp.net Signal sessions
       this.sock.ev.on("contacts.upsert", (contacts) => {
@@ -568,14 +603,20 @@ export class WhatsAppClient {
           this.connectionStatus = "disconnected";
           this.activeUser = null;
           const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-          const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+          const shouldReconnect =
+            !this.shuttingDown && !isServerless && statusCode !== DisconnectReason.loggedOut;
 
           console.log(
             `[WhatsApp] Connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`
           );
 
+          if (this.shuttingDown || isServerless) {
+            return;
+          }
+
           if (shouldReconnect) {
             setTimeout(() => {
+              if (this.shuttingDown) return;
               this.start().catch((err) => {
                 console.warn("[WhatsApp] Reconnect retry error:", err?.message || err);
               });
@@ -586,6 +627,7 @@ export class WhatsAppClient {
               fs.rmSync(this.authDir, { recursive: true, force: true });
             } catch (_) {}
             setTimeout(() => {
+              if (this.shuttingDown) return;
               this.start().catch((err) => {
                 console.warn("[WhatsApp] Reconnect after logout retry error:", err?.message || err);
               });
@@ -597,6 +639,7 @@ export class WhatsAppClient {
           this.latestQrDataUrl = null;
           this.latestPairingCode = null;
           this.activeUser = this.sock?.user || null;
+          this.refreshSessionBase64();
           // Anchor boot cutoff so any queued offline messages from before reconnect never re-run
           AntiSpamEngine.setBootTime(Date.now());
 
